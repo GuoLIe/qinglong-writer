@@ -1,41 +1,100 @@
 use crate::{db, models::*};
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::{fmt, time::Duration};
 use tauri::State;
 
 const SYSTEM_PROMPT: &str = r#"你是青龙小说助手的长篇网文创作引擎。遵循以下原则：先确定读者情绪再设计故事；先大纲后正文；每章只加载写对本章必需的信息；主角拥有关键选择与收益结算权；终局底牌逐步释放。结构化任务只返回合法 JSON。禁止复刻具体作品、作者或角色，减少总结句、机械排比和无效注水。"#;
 
-async fn request_json(settings: &StoredModelSettings, prompt: String) -> Option<(Value, String, i64)> {
-    if settings.api_key.is_empty() || settings.model.is_empty() {
-        return None;
+#[derive(Debug)]
+pub(crate) enum ModelError {
+    Configuration,
+    Authentication(String),
+    NotFound(String),
+    RateLimit(String),
+    Timeout,
+    Unavailable(String),
+    InvalidResponse(String),
+}
+
+impl fmt::Display for ModelError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Configuration => write!(formatter, "模型配置不完整：已填写模型 ID，但缺少 API Key"),
+            Self::Authentication(detail) => write!(formatter, "模型服务认证失败，请检查 API Key：{}", detail),
+            Self::NotFound(detail) => write!(formatter, "模型或接口地址不存在，请检查 Base URL 和模型 ID：{}", detail),
+            Self::RateLimit(detail) => write!(formatter, "模型服务额度不足或请求过快，请稍后重试：{}", detail),
+            Self::Timeout => write!(formatter, "模型请求超过 90 秒，请稍后重试"),
+            Self::Unavailable(detail) => write!(formatter, "模型服务暂时不可用：{}", detail),
+            Self::InvalidResponse(detail) => write!(formatter, "模型返回格式错误：{}", detail),
+        }
+    }
+}
+
+fn provider_detail(raw: &str) -> String {
+    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let detail = serde_json::from_str::<Value>(&compact).ok().and_then(|value| {
+        value.pointer("/error/message").and_then(Value::as_str)
+            .or_else(|| value.get("error").and_then(Value::as_str))
+            .or_else(|| value.get("message").and_then(Value::as_str))
+            .map(str::to_string)
+    }).unwrap_or_else(|| if compact.is_empty() { "服务商未返回错误详情".into() } else { compact });
+    detail.chars().take(240).collect()
+}
+
+pub(crate) async fn request_json_with_skill(settings: &StoredModelSettings, skill_prompt: &str, prompt: String) -> Result<Option<(Value, String, i64)>, ModelError> {
+    if settings.model.is_empty() {
+        return Ok(None);
+    }
+    if settings.api_key.is_empty() {
+        return Err(ModelError::Configuration);
     }
     let endpoint = format!("{}/chat/completions", settings.base_url.trim_end_matches('/'));
-    let response = Client::new()
+    let client = Client::builder().timeout(Duration::from_secs(90)).build()
+        .map_err(|error| ModelError::Unavailable(error.to_string()))?;
+    let response = client
         .post(endpoint)
         .bearer_auth(&settings.api_key)
         .json(&json!({
             "model": settings.model,
             "temperature": 0.82,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": format!("{}\n\n当前启用的 Skill 指令：\n{}", SYSTEM_PROMPT, skill_prompt)},
                 {"role": "user", "content": prompt}
             ]
         }))
-        .send().await.ok()?;
-    if !response.status().is_success() {
-        return None;
+        .send().await.map_err(|error| {
+            if error.is_timeout() { ModelError::Timeout } else { ModelError::Unavailable(error.to_string()) }
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        let detail = provider_detail(&response.text().await.unwrap_or_default());
+        return Err(match status.as_u16() {
+            401 | 403 => ModelError::Authentication(detail),
+            404 => ModelError::NotFound(detail),
+            429 => ModelError::RateLimit(detail),
+            _ => ModelError::Unavailable(format!("HTTP {}：{}", status.as_u16(), detail)),
+        });
     }
-    let payload: Value = response.json().await.ok()?;
-    let raw = payload.pointer("/choices/0/message/content")?.as_str()?.trim();
-    let cleaned = raw.strip_prefix("```json").or_else(|| raw.strip_prefix("```")).unwrap_or(raw).strip_suffix("```").unwrap_or(raw).trim();
+    let payload: Value = response.json().await
+        .map_err(|_| ModelError::InvalidResponse("服务响应无法解析".into()))?;
+    let raw = payload.pointer("/choices/0/message/content").and_then(Value::as_str)
+        .ok_or_else(|| ModelError::InvalidResponse("缺少 choices[0].message.content".into()))?.trim();
+    let without_prefix = raw.strip_prefix("```json").or_else(|| raw.strip_prefix("```")).unwrap_or(raw);
+    let cleaned = without_prefix.strip_suffix("```").unwrap_or(without_prefix).trim();
     let value = serde_json::from_str::<Value>(cleaned).ok().or_else(|| {
         let start = cleaned.find('{')?;
         let end = cleaned.rfind('}')?;
         serde_json::from_str(&cleaned[start..=end]).ok()
-    })?;
+    }).ok_or_else(|| ModelError::InvalidResponse("未返回合法 JSON".into()))?;
     let tokens = payload.pointer("/usage/total_tokens").and_then(Value::as_i64).unwrap_or(0);
     let provider = if settings.provider_name.is_empty() { settings.model.clone() } else { settings.provider_name.clone() };
-    Some((value, provider, tokens))
+    Ok(Some((value, provider, tokens)))
+}
+
+#[cfg(test)]
+async fn request_json(settings: &StoredModelSettings, prompt: String) -> Result<Option<(Value, String, i64)>, ModelError> {
+    request_json_with_skill(settings, "", prompt).await
 }
 
 fn fallback_bible(project: &StoryProject) -> String {
@@ -102,35 +161,130 @@ fn fallback_chapter(bundle: &ProjectBundle, chapter_no: i64) -> Result<Generated
     })
 }
 
-async fn generated_chapter(bundle: &ProjectBundle, chapter_no: i64, settings: &StoredModelSettings) -> Result<GeneratedChapter, String> {
-    let fallback = fallback_chapter(bundle, chapter_no)?;
+async fn generated_chapter(bundle: &ProjectBundle, chapter_no: i64, settings: &StoredModelSettings, skill_prompt: &str) -> Result<GeneratedChapter, String> {
     let chapter = bundle.chapters.iter().find(|item| item.chapter_no == chapter_no).ok_or_else(|| "章节细纲不存在".to_string())?;
-    let bible = bundle.artifacts.iter().find(|item| item.kind == "story_bible").map(|item| item.content.as_str()).unwrap_or("无");
+    let bible = bundle.artifacts.iter().find(|item| item.kind == "story_bible" || item.kind == "short_concept").map(|item| item.content.as_str()).unwrap_or("无");
     let recent = bundle.chapters.iter().filter(|item| item.status == "complete" && item.chapter_no < chapter_no).rev().take(3).map(|item| format!("第{}章：{}", item.chapter_no, item.summary)).collect::<Vec<_>>().join("\n");
     let memories = bundle.memory.iter().take(18).map(|item| format!("[{}] {}：{}", item.r#type, item.title, item.content)).collect::<Vec<_>>().join("\n");
-    let prompt = format!("撰写《{}》第{}章。\n本章细纲：{}\n故事圣经：{}\n近期章节：{}\n相关记忆：{}\n目标1800-2600个中文字符。返回 JSON：{{\"title\":\"章名\",\"content\":\"正文\",\"summary\":\"摘要\",\"facts\":[{{\"type\":\"character|foreshadow|timeline|world|relationship\",\"title\":\"\",\"content\":\"\",\"importance\":80}}],\"review\":{{\"score\":90,\"note\":\"审稿结论\",\"category\":\"节奏\"}}}}。", bundle.project.title, chapter_no, chapter.outline, bible.chars().take(4500).collect::<String>(), recent, memories);
-    let Some((value, provider, tokens)) = request_json(settings, prompt).await else { return Ok(fallback); };
-    let mut generated = serde_json::from_value::<GeneratedChapter>(json!({
-        "title": value.get("title").and_then(Value::as_str).unwrap_or(&fallback.title),
-        "content": value.get("content").and_then(Value::as_str).unwrap_or(&fallback.content),
-        "summary": value.get("summary").and_then(Value::as_str).unwrap_or(&fallback.summary),
-        "facts": value.get("facts").cloned().unwrap_or_else(|| serde_json::to_value(&fallback.facts).unwrap()),
-        "review": value.get("review").cloned().unwrap_or_else(|| serde_json::to_value(&fallback.review).unwrap()),
-        "provider": provider,
-        "tokens": tokens
-    })).unwrap_or(fallback);
-    generated.provider = provider;
-    generated.tokens = tokens;
+    let unit_name = if bundle.project.kind == "short" { "节" } else { "章" };
+    let target = if bundle.project.kind == "short" { "800-1800" } else { "1800-2600" };
+    let prompt = format!("撰写《{}》第{}{}。\n本节细纲：{}\n核心设定：{}\n近期内容：{}\n相关记忆：{}\n目标{}个中文字符。短篇必须保持单一核心反转与情绪递增，长篇必须延续主线。返回 JSON：{{\"title\":\"标题\",\"content\":\"正文\",\"summary\":\"摘要\",\"facts\":[{{\"type\":\"character|foreshadow|timeline|world|relationship\",\"title\":\"\",\"content\":\"\",\"importance\":80}}],\"review\":{{\"score\":90,\"note\":\"审稿结论\",\"category\":\"节奏\"}}}}。", bundle.project.title, chapter_no, unit_name, chapter.outline, bible.chars().take(4500).collect::<String>(), recent, memories, target);
+    let Some((mut value, provider, tokens)) = request_json_with_skill(settings, skill_prompt, prompt).await.map_err(|error| error.to_string())? else {
+        return fallback_chapter(bundle, chapter_no);
+    };
+    let object = value.as_object_mut().ok_or_else(|| "模型返回格式错误：顶层必须是 JSON 对象".to_string())?;
+    object.insert("provider".into(), Value::String(provider));
+    object.insert("tokens".into(), Value::Number(tokens.into()));
+    let generated = serde_json::from_value::<GeneratedChapter>(value)
+        .map_err(|error| format!("模型返回格式错误：{}", error))?;
+    if generated.title.trim().is_empty() || generated.content.trim().is_empty() || generated.summary.trim().is_empty() {
+        return Err("模型返回格式错误：title、content 和 summary 不得为空".into());
+    }
+    if generated.facts.is_empty() {
+        return Err("模型返回格式错误：facts 不得为空".into());
+    }
+    for fact in &generated.facts {
+        if !["character", "foreshadow", "timeline", "world", "relationship"].contains(&fact.r#type.as_str()) {
+            return Err(format!("模型返回格式错误：不支持的事实类型 {}", fact.r#type));
+        }
+        if fact.title.trim().is_empty() || fact.content.trim().is_empty() || !(1..=100).contains(&fact.importance) {
+            return Err("模型返回格式错误：事实标题、内容或重要度无效".into());
+        }
+    }
+    if generated.review.note.trim().is_empty() || generated.review.category.trim().is_empty() || !(1..=100).contains(&generated.review.score) {
+        return Err("模型返回格式错误：review 字段无效".into());
+    }
     Ok(generated)
 }
 
-pub async fn execute(state: State<'_, db::AppState>, project_id: String) -> Result<ProjectBundle, String> {
-    let settings = db::read_settings(&state.settings_path);
-    let engine = db::engine_info(&settings);
-    let bundle = {
+fn fallback_short_concept(bundle: &ProjectBundle) -> String {
+    let spec = bundle.short_spec.as_ref();
+    format!(
+        "# 《{}》短篇创作卡\n\n## 情绪目标\n{}\n\n## 叙事视角\n{}\n\n## 平台模板\n{}\n\n## 核心反转\n主角以为自己正在追查一场背叛，最终发现被隐瞒的选择其实是对方替主角承担的代价。\n\n## 情绪曲线\n异常钩子 → 误解加深 → 证据反转 → 主动选择 → 余韵收束。\n\n## 约束\n只保留一条主冲突、一个核心反转；所有细节必须服务于最终情绪。",
+        bundle.project.title,
+        spec.map(|item| item.target_emotion.as_str()).unwrap_or("紧张后的释然"),
+        spec.map(|item| item.point_of_view.as_str()).unwrap_or("第一人称"),
+        spec.map(|item| item.platform_template.as_str()).unwrap_or("通用短篇"),
+    )
+}
+
+fn fallback_short_outline(bundle: &ProjectBundle) -> String {
+    let count = bundle.project.total_chapters;
+    let mut lines = vec![format!("# 《{}》短篇分节大纲", bundle.project.title)];
+    for section in 1..=count {
+        let ratio = section as f64 / count as f64;
+        let beat = if ratio <= 0.2 { "事件钩子" } else if ratio <= 0.55 { "误解与压力递增" } else if ratio <= 0.8 { "证据翻转" } else { "选择与情绪结算" };
+        lines.push(format!("\n## 第{}节：{}\n围绕“{}”推进一个不可逆动作，节尾增加新证据，不引入旁支主线。", section, beat, bundle.project.premise));
+    }
+    lines.join("\n")
+}
+
+pub async fn reanalyze_chapter(state: State<'_, db::AppState>, chapter_id: String) -> Result<ProjectBundle, String> {
+    let (chapter, bundle, settings, skill_prompt) = {
         let connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
-        db::get_bundle(&connection, &project_id, engine.clone())?
+        let chapter = db::get_chapter(&connection, &chapter_id)?;
+        let project = db::get_project(&connection, &chapter.project_id)?;
+        let slug = if project.kind == "short" { "story-short-write" } else { "story-long-write" };
+        let (settings, skill_prompt, _) = db::settings_for_skill(&connection, slug, &state.settings_path)?;
+        let bundle = db::get_bundle(&connection, &chapter.project_id, db::engine_info(&settings))?;
+        (chapter, bundle, settings, skill_prompt)
     };
+    if chapter.content.trim().is_empty() { return Err("章节正文为空，无法重新分析".into()); }
+    let prompt = format!("重新分析《{}》第{}{}的人工修订正文。仅基于当前正文重建摘要、记忆事实和审稿结论。返回 JSON：{{\"summary\":\"\",\"facts\":[{{\"type\":\"character|foreshadow|timeline|world|relationship\",\"title\":\"\",\"content\":\"\",\"importance\":80}}],\"review\":{{\"score\":90,\"note\":\"\",\"category\":\"节奏\"}}}}。正文：{}", bundle.project.title, chapter.chapter_no, if bundle.project.kind == "short" { "节" } else { "章" }, chapter.content);
+    let analysis = if let Some((mut value, provider, tokens)) = request_json_with_skill(&settings, &skill_prompt, prompt).await.map_err(|error| error.to_string())? {
+        let object = value.as_object_mut().ok_or_else(|| "模型返回格式错误：顶层必须是 JSON 对象".to_string())?;
+        object.insert("provider".into(), Value::String(provider));
+        object.insert("tokens".into(), Value::Number(tokens.into()));
+        serde_json::from_value::<GeneratedAnalysis>(value).map_err(|error| format!("模型返回格式错误：{}", error))?
+    } else {
+        GeneratedAnalysis {
+            summary: chapter.content.chars().take(120).collect::<String>(),
+            facts: vec![GeneratedFact { r#type: "timeline".into(), title: format!("第{}节修订", chapter.chapter_no), content: "本节已经人工修订，后续内容应以当前版本为准。".into(), importance: 80 }],
+            review: GeneratedReview { score: 88, note: "已基于修订正文重建摘要与记忆。".into(), category: "一致性".into() },
+            provider: "桌面演示引擎".into(), tokens: 0,
+        }
+    };
+    let project_id = {
+        let mut connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
+        db::save_chapter_analysis(&mut connection, &chapter_id, &analysis)?
+    };
+    let connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
+    db::get_bundle(&connection, &project_id, db::engine_info(&settings))
+}
+
+pub async fn analyze_scan(job: &ScanJob, entries: &[ScanEntry], settings: &StoredModelSettings, skill_prompt: &str) -> Result<String, String> {
+    let compact = entries.iter().map(|entry| json!({
+        "rank": entry.rank, "title": entry.title, "author": entry.author, "genre": entry.genre,
+        "words": entry.word_count, "metric": format!("{} {}", entry.metric_name, entry.metric_value),
+        "tags": entry.tags, "intro": entry.intro
+    })).collect::<Vec<_>>();
+    let prompt = format!("分析以下真实榜单样本并输出可执行的长篇扫榜报告。平台：{}；榜单：{}；频道：{}。必须区分单本个例与跨样本趋势；包含数据质量、题材分布、书名/标签模式、3 个选题方向、每个方向的失败风险和只读验证动作。不得建议使用盗版站、侵权抓取、冒充用户发帖/投票或未经确认发布测试内容。返回 JSON：{{\"markdown\":\"完整 Markdown 报告\"}}。样本：{}", job.platform, job.rank_type, job.channel, serde_json::to_string(&compact).unwrap_or_default());
+    if let Some((value, _, _)) = request_json_with_skill(settings, skill_prompt, prompt).await.map_err(|error| error.to_string())? {
+        return value.get("markdown").and_then(Value::as_str).filter(|value| !value.trim().is_empty()).map(str::to_string).ok_or_else(|| "模型返回格式错误：markdown 缺失".to_string());
+    }
+    use std::collections::BTreeMap;
+    let mut genres = BTreeMap::<String, i64>::new();
+    for entry in entries {
+        let genre = if entry.genre.trim().is_empty() { "待补" } else { entry.genre.trim() };
+        *genres.entry(genre.to_string()).or_default() += 1;
+    }
+    let mut ranking = genres.into_iter().collect::<Vec<_>>();
+    ranking.sort_by(|a, b| b.1.cmp(&a.1));
+    let genre_lines = ranking.iter().take(8).enumerate().map(|(index, (genre, count))| format!("| {} | {} | {} |", index + 1, genre, count)).collect::<Vec<_>>().join("\n");
+    let titles = entries.iter().take(10).map(|entry| format!("《{}》", entry.title)).collect::<Vec<_>>().join("、");
+    Ok(format!("# 长篇网文扫榜报告：{}\n\n## 数据质量\n\n- 榜单：{} / {}\n- 有效条目：{} / {}\n- 质量状态：{}\n- 说明：当前为桌面规则引擎分析；配置模型后可生成更深入的语义报告。\n\n## 题材分布\n\n| 排名 | 题材 | 样本数 |\n|---:|---|---:|\n{}\n\n## 榜单样本\n\n{}\n\n## 趋势判断\n\n- 同一题材至少出现 3 次才记为候选信号，单本排名不直接等于市场趋势。\n- 样本不足 15 本时，所有选题可行性最高只标记为“中”。\n- 书名、简介与标签仍需结合详情数据复核。\n\n## 值得验证的方向\n\n1. 从头部重复题材中选择一个熟悉方向，换用不同身份/职业切口；风险是同质化，验证动作是复扫新书榜。\n2. 把两个高频标签做因果组合；风险是设定堆叠，验证动作是先写三章并检查读者契约。\n3. 选择中频但连续出现的细分方向；风险是样本偶然，验证动作是跨榜单补足 15 本样本。\n", job.platform, job.rank_type, job.channel, entries.len(), job.sample_limit, if entries.len() >= 15 { "OK" } else { "数据稀疏" }, genre_lines, titles))
+}
+
+pub async fn execute(state: State<'_, db::AppState>, project_id: String) -> Result<ProjectBundle, String> {
+    let (settings, skill_prompt, bundle) = {
+        let connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
+        let project = db::get_project(&connection, &project_id)?;
+        let skill_slug = if project.kind == "short" { "story-short-write" } else { "story-long-write" };
+        let (settings, skill_prompt, _) = db::settings_for_skill(&connection, skill_slug, &state.settings_path)?;
+        let bundle = db::get_bundle(&connection, &project_id, db::engine_info(&settings))?;
+        (settings, skill_prompt, bundle)
+    };
+    let engine = db::engine_info(&settings);
     if bundle.project.status == "running" { return Err("当前项目已有生成任务正在运行".into()); }
     let run_id = {
         let connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
@@ -139,12 +293,92 @@ pub async fn execute(state: State<'_, db::AppState>, project_id: String) -> Resu
         id
     };
 
-    let result: Result<(), String> = match bundle.project.stage.as_str() {
+    let result: Result<(), String> = async {
+      match bundle.project.stage.as_str() {
+        "short_concept" => {
+            let spec = bundle.short_spec.as_ref().ok_or_else(|| "短篇创作设置不存在".to_string())?;
+            let prompt = format!("为短篇小说《{}》建立创作卡。平台模板：{}；目标情绪：{}；视角：{}；题材：{}；创意：{}。只保留一个核心反转，设计可在 {} 字内完成的情绪曲线。返回 JSON：{{\"markdown\":\"完整创作卡\",\"coreReversal\":\"一句话核心反转\"}}。", bundle.project.title, spec.platform_template, spec.target_emotion, spec.point_of_view, bundle.project.genre, bundle.project.premise, bundle.project.target_words);
+            let response = request_json_with_skill(&settings, &skill_prompt, prompt).await.map_err(|error| error.to_string())?;
+            let (markdown, reversal, tokens) = match response {
+                Some((value, _, tokens)) => {
+                    let markdown = value.get("markdown").and_then(Value::as_str).filter(|value| !value.trim().is_empty()).ok_or_else(|| "模型返回格式错误：markdown 缺失".to_string())?;
+                    let reversal = value.get("coreReversal").and_then(Value::as_str).filter(|value| !value.trim().is_empty()).ok_or_else(|| "模型返回格式错误：coreReversal 缺失".to_string())?;
+                    (markdown.to_string(), reversal.to_string(), tokens)
+                }
+                None => {
+                    let markdown = fallback_short_concept(&bundle);
+                    let reversal = markdown.split("## 核心反转\n").nth(1).and_then(|value| value.lines().next()).unwrap_or("误解背后是一次替代承担").to_string();
+                    (markdown, reversal, 0)
+                }
+            };
+            let connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
+            db::upsert_artifact(&connection, &project_id, "short_concept", "短篇创作卡", &markdown)?;
+            db::update_short_story_progress(&connection, &project_id, Some(&reversal), None)?;
+            db::update_project(&connection, &project_id, Some("short_outline"), Some("ready"), Some(20), None)?;
+            db::finish_run(&connection, &run_id, "短篇创作卡与核心反转已确定", tokens, "complete")
+        }
+        "short_outline" => {
+            let concept = bundle.artifacts.iter().find(|item| item.kind == "short_concept").map(|item| item.content.as_str()).unwrap_or("无");
+            let prompt = format!("把《{}》拆成 {} 节短篇大纲。必须只有一条主冲突，反转前有公平铺垫，每节推进不可逆动作。创作卡：{}。返回 JSON：{{\"markdown\":\"完整分节大纲\",\"chapters\":[{{\"chapterNo\":1,\"title\":\"\",\"outline\":\"\"}}]}}。", bundle.project.title, bundle.project.total_chapters, concept);
+            let response = request_json_with_skill(&settings, &skill_prompt, prompt).await.map_err(|error| error.to_string())?;
+            let (markdown, supplied, tokens) = match response {
+                Some((value, _, tokens)) => {
+                    let markdown = value.get("markdown").and_then(Value::as_str).filter(|value| !value.trim().is_empty()).ok_or_else(|| "模型返回格式错误：markdown 缺失".to_string())?;
+                    let supplied = value.get("chapters").and_then(Value::as_array).ok_or_else(|| "模型返回格式错误：chapters 必须是数组".to_string())?;
+                    (markdown.to_string(), supplied.clone(), tokens)
+                }
+                None => (fallback_short_outline(&bundle), Vec::new(), 0),
+            };
+            let connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
+            db::upsert_artifact(&connection, &project_id, "short_outline", "短篇分节大纲", &markdown)?;
+            for section in 1..=bundle.project.total_chapters {
+                let ratio = section as f64 / bundle.project.total_chapters as f64;
+                let fallback_title = if ratio <= 0.2 { "异常出现" } else if ratio <= 0.55 { "误解加深" } else if ratio <= 0.8 { "证据翻转" } else { "最后选择" };
+                let fallback_plan = format!("第{}节推进单一冲突，完成一个不可逆动作，并以新证据收尾。", section);
+                let supplied_item = supplied.iter().find(|item| item.get("chapterNo").and_then(Value::as_i64) == Some(section));
+                let title = supplied_item.and_then(|item| item.get("title")).and_then(Value::as_str).unwrap_or(fallback_title);
+                let outline = supplied_item.and_then(|item| item.get("outline")).and_then(Value::as_str).unwrap_or(&fallback_plan);
+                db::upsert_chapter_plan(&connection, &project_id, section, title, outline)?;
+            }
+            db::update_project(&connection, &project_id, Some("short_drafting"), Some("ready"), Some(30), None)?;
+            db::finish_run(&connection, &run_id, "短篇分节大纲已就绪", tokens, "complete")
+        }
+        "short_drafting" => {
+            let next_section = bundle.project.current_chapter + 1;
+            if next_section > bundle.project.total_chapters {
+                let connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
+                db::update_project(&connection, &project_id, Some("short_review"), Some("ready"), Some(96), None)?;
+                db::finish_run(&connection, &run_id, "短篇正文完成，进入终审", 0, "complete")
+            } else {
+                let generated = generated_chapter(&bundle, next_section, &settings, &skill_prompt).await?;
+                let progress = (30.0 + next_section as f64 / bundle.project.total_chapters as f64 * 65.0).round() as i64;
+                let next_stage = if next_section >= bundle.project.total_chapters { "short_review" } else { "short_drafting" };
+                let connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
+                db::save_generated_chapter(&connection, &project_id, next_section, &generated)?;
+                db::update_short_story_progress(&connection, &project_id, None, Some(next_section))?;
+                db::update_project(&connection, &project_id, Some(next_stage), Some("ready"), Some(if next_stage == "short_review" { 96 } else { progress.min(95) }), Some(next_section))?;
+                db::finish_run(&connection, &run_id, &format!("第{}节《{}》已生成并写入记忆", next_section, generated.title), generated.tokens, "complete")
+            }
+        }
+        "short_review" => {
+            let stale = bundle.chapters.iter().filter(|item| item.analysis_status == "stale").count();
+            let report = format!("# 《{}》短篇终审\n\n- 完成分节：{}\n- 当前总字数：{}\n- 待重新分析分节：{}\n- 核心反转：{}\n- 结论：结构已闭合，可人工终校并导出。", bundle.project.title, bundle.project.current_chapter, bundle.chapters.iter().map(|item| item.word_count).sum::<i64>(), stale, bundle.short_spec.as_ref().map(|item| item.core_reversal.as_str()).unwrap_or("未设置"));
+            let connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
+            db::upsert_artifact(&connection, &project_id, "short_review", "短篇终审报告", &report)?;
+            db::update_project(&connection, &project_id, Some("finished"), Some("finished"), Some(100), None)?;
+            db::finish_run(&connection, &run_id, "短篇终审完成，项目已可导出", 0, "complete")
+        }
         "setup" => {
             let prompt = format!("为长篇小说《{}》建立故事圣经。题材：{}；平台：{}；预计字数：{}；基调：{}；创意：{}。返回 JSON：{{\"markdown\":\"包含读者契约、主角、世界规则、核心冲突和终局储备的完整文档\"}}。", bundle.project.title, bundle.project.genre, bundle.project.platform, bundle.project.target_words, bundle.project.tone, bundle.project.premise);
-            let response = request_json(&settings, prompt).await;
-            let markdown = response.as_ref().and_then(|(value, _, _)| value.get("markdown").and_then(Value::as_str)).map(str::to_string).unwrap_or_else(|| fallback_bible(&bundle.project));
-            let tokens = response.as_ref().map(|(_, _, tokens)| *tokens).unwrap_or(0);
+            let response = request_json_with_skill(&settings, &skill_prompt, prompt).await.map_err(|error| error.to_string())?;
+            let (markdown, tokens) = match response {
+                Some((value, _, tokens)) => {
+                    let markdown = value.get("markdown").and_then(Value::as_str).filter(|value| !value.trim().is_empty())
+                        .ok_or_else(|| "模型返回格式错误：markdown 缺失或为空".to_string())?;
+                    (markdown.to_string(), tokens)
+                }
+                None => (fallback_bible(&bundle.project), 0),
+            };
             let connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
             db::upsert_artifact(&connection, &project_id, "story_bible", "故事圣经", &markdown)?;
             db::update_project(&connection, &project_id, Some("outline"), Some("ready"), Some(16), None)?;
@@ -153,10 +387,29 @@ pub async fn execute(state: State<'_, db::AppState>, project_id: String) -> Resu
         "outline" => {
             let bible = bundle.artifacts.iter().find(|item| item.kind == "story_bible").map(|item| item.content.as_str()).unwrap_or("无");
             let prompt = format!("根据故事圣经设计《{}》四阶段全书大纲，并给出前12章细纲。总章节数：{}。故事圣经：{}。返回 JSON：{{\"markdown\":\"全书大纲\",\"chapters\":[{{\"chapterNo\":1,\"title\":\"\",\"outline\":\"本章目标、关键选择、冲突、收益、钩子\"}}]}}。", bundle.project.title, bundle.project.total_chapters, bible.chars().take(6000).collect::<String>());
-            let response = request_json(&settings, prompt).await;
-            let markdown = response.as_ref().and_then(|(value, _, _)| value.get("markdown").and_then(Value::as_str)).map(str::to_string).unwrap_or_else(|| fallback_outline(&bundle.project));
-            let supplied = response.as_ref().and_then(|(value, _, _)| value.get("chapters")).and_then(Value::as_array).cloned().unwrap_or_default();
-            let tokens = response.as_ref().map(|(_, _, tokens)| *tokens).unwrap_or(0);
+            let response = request_json_with_skill(&settings, &skill_prompt, prompt).await.map_err(|error| error.to_string())?;
+            let (markdown, supplied, tokens) = match response {
+                Some((value, _, tokens)) => {
+                    let markdown = value.get("markdown").and_then(Value::as_str).filter(|value| !value.trim().is_empty())
+                        .ok_or_else(|| "模型返回格式错误：markdown 缺失或为空".to_string())?;
+                    let supplied = value.get("chapters").and_then(Value::as_array)
+                        .ok_or_else(|| "模型返回格式错误：chapters 必须是数组".to_string())?;
+                    if supplied.is_empty() {
+                        return Err("模型返回格式错误：chapters 不得为空".into());
+                    }
+                    for item in supplied {
+                        let chapter_no = item.get("chapterNo").and_then(Value::as_i64)
+                            .ok_or_else(|| "模型返回格式错误：chapterNo 必须是整数".to_string())?;
+                        let title = item.get("title").and_then(Value::as_str).filter(|value| !value.trim().is_empty());
+                        let outline = item.get("outline").and_then(Value::as_str).filter(|value| !value.trim().is_empty());
+                        if chapter_no < 1 || chapter_no > bundle.project.total_chapters || title.is_none() || outline.is_none() {
+                            return Err("模型返回格式错误：章节编号、标题或细纲无效".into());
+                        }
+                    }
+                    (markdown.to_string(), supplied.clone(), tokens)
+                }
+                None => (fallback_outline(&bundle.project), Vec::new(), 0),
+            };
             let connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
             db::upsert_artifact(&connection, &project_id, "master_outline", "全书大纲", &markdown)?;
             for chapter_no in 1..=bundle.project.total_chapters {
@@ -176,7 +429,7 @@ pub async fn execute(state: State<'_, db::AppState>, project_id: String) -> Resu
                 db::update_project(&connection, &project_id, Some("review"), Some("ready"), Some(96), None)?;
                 db::finish_run(&connection, &run_id, "正文生成完成，进入全书终审", 0, "complete")
             } else {
-                let generated = generated_chapter(&bundle, next_chapter, &settings).await?;
+                let generated = generated_chapter(&bundle, next_chapter, &settings, &skill_prompt).await?;
                 let progress = (28.0 + next_chapter as f64 / bundle.project.total_chapters as f64 * 67.0).round() as i64;
                 let next_stage = if next_chapter >= bundle.project.total_chapters { "review" } else { "drafting" };
                 let connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
@@ -202,7 +455,8 @@ pub async fn execute(state: State<'_, db::AppState>, project_id: String) -> Resu
             db::update_project(&connection, &project_id, Some("finished"), Some("finished"), Some(100), None)?;
             db::finish_run(&connection, &run_id, "项目已经完成，无需继续生成", 0, "complete")
         }
-    };
+      }
+    }.await;
 
     if let Err(message) = result {
         if let Ok(connection) = state.db.lock() {
@@ -213,4 +467,64 @@ pub async fn execute(state: State<'_, db::AppState>, project_id: String) -> Resu
     }
     let connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
     db::get_bundle(&connection, &project_id, db::engine_info(&settings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    fn mock_server(status: &str, body: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let address = listener.local_addr().expect("mock address");
+        let status = status.to_string();
+        let body = body.to_string();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut request = [0_u8; 8192];
+            let _ = stream.read(&mut request);
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status,
+                body.len(),
+                body,
+            );
+            stream.write_all(response.as_bytes()).expect("write response");
+        });
+        format!("http://{}", address)
+    }
+
+    fn configured_settings(base_url: String) -> StoredModelSettings {
+        StoredModelSettings {
+            base_url,
+            model: "test-model".into(),
+            provider_name: "测试服务".into(),
+            api_key: "secret".into(),
+        }
+    }
+
+    #[test]
+    fn configured_rate_limit_is_an_error_instead_of_demo_fallback() {
+        let base_url = mock_server("429 Too Many Requests", r#"{"error":{"message":"quota exhausted"}}"#);
+        let result = tauri::async_runtime::block_on(request_json(
+            &configured_settings(base_url),
+            "test".into(),
+        ));
+        assert!(matches!(result, Err(ModelError::RateLimit(detail)) if detail == "quota exhausted"));
+    }
+
+    #[test]
+    fn configured_invalid_json_is_an_error_instead_of_demo_fallback() {
+        let body = r#"{"choices":[{"message":{"content":"not-json"}}]}"#;
+        let base_url = mock_server("200 OK", body);
+        let result = tauri::async_runtime::block_on(request_json(
+            &configured_settings(base_url),
+            "test".into(),
+        ));
+        assert!(matches!(result, Err(ModelError::InvalidResponse(_))));
+    }
 }

@@ -1,53 +1,50 @@
-import type { ProjectBundle, StoryProject } from "./types";
+import type {
+  BrowserSessionStatus, ChapterRevision, CreateProjectInput, CreateScanJobInput, EngineInfo, ModelProfile,
+  ProjectBundle, SaveModelProfileInput, SaveSkillDraftInput, ScanBundle, ScanJob, SkillDefinition,
+  SkillUpdateResult, SkillVersion, StoryProject, TrashItem, UpdateChapterInput,
+} from "./types";
 
-export interface DesktopModelSettings {
-  baseUrl: string;
-  model: string;
-  providerName: string;
-  hasApiKey: boolean;
-  apiKey?: string;
-}
+export interface DesktopModelSettings { baseUrl: string; model: string; providerName: string; hasApiKey: boolean; apiKey?: string; }
 
 async function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   const { invoke: tauriInvoke } = await import("@tauri-apps/api/core");
   return tauriInvoke<T>(command, args);
 }
 
-export async function desktopApi<T>(url: string, options?: RequestInit): Promise<T> {
-  const method = (options?.method || "GET").toUpperCase();
-  const body = options?.body ? JSON.parse(String(options.body)) as Record<string, unknown> : {};
+export const api = {
+  listProjects: () => invoke<{ projects: StoryProject[]; engine: EngineInfo }>("list_projects"),
+  getProject: (projectId: string) => invoke<ProjectBundle>("get_project_bundle", { projectId }),
+  createProject: (input: CreateProjectInput) => invoke<ProjectBundle>("create_project", { input }),
+  setProjectStatus: (projectId: string, status: string) => invoke<ProjectBundle>("update_project_status", { projectId, status }),
+  generate: (projectId: string) => invoke<ProjectBundle>("generate_next_step", { projectId }),
+  updateChapter: (chapterId: string, input: UpdateChapterInput) => invoke<ProjectBundle>("update_chapter", { chapterId, input }),
+  chapterRevisions: (chapterId: string) => invoke<ChapterRevision[]>("list_chapter_revisions", { chapterId }),
+  restoreChapterRevision: (chapterId: string, revisionId: string) => invoke<ProjectBundle>("restore_chapter_revision", { chapterId, revisionId }),
+  reanalyzeChapter: (chapterId: string) => invoke<ProjectBundle>("reanalyze_chapter", { chapterId }),
+  remove: (entityType: string, entityId: string) => invoke<void>("delete_entity", { entityType, entityId }),
+  trash: () => invoke<TrashItem[]>("list_trash"),
+  restoreTrash: (trashId: string) => invoke<void>("restore_trash_item", { trashId }),
+  permanentlyDelete: (trashId: string) => invoke<void>("permanently_delete_trash_item", { trashId }),
+  emptyTrash: () => invoke<void>("empty_trash"),
+  modelProfiles: () => invoke<ModelProfile[]>("list_model_profiles"),
+  saveModelProfile: (input: SaveModelProfileInput) => invoke<ModelProfile>("save_model_profile", { input }),
+  skills: () => invoke<SkillDefinition[]>("list_skills"),
+  skillVersions: (skillId: string) => invoke<SkillVersion[]>("list_skill_versions", { skillId }),
+  saveSkillDraft: (input: SaveSkillDraftInput) => invoke<SkillVersion>("save_skill_draft", { input }),
+  publishSkill: (versionId: string, newVersion: string) => invoke<SkillVersion>("publish_skill_version", { versionId, newVersion }),
+  activateSkill: (skillId: string, versionId: string) => invoke<void>("activate_skill_version", { skillId, versionId }),
+  enableSkill: (skillId: string, enabled: boolean) => invoke<void>("set_skill_enabled", { skillId, enabled }),
+  checkSkillUpdates: () => invoke<SkillUpdateResult>("check_skill_updates"),
+  createScan: (input: CreateScanJobInput) => invoke<ScanJob>("create_scan_job", { input }),
+  scans: () => invoke<ScanJob[]>("list_scan_jobs"),
+  scan: (jobId: string) => invoke<ScanBundle>("get_scan_bundle", { jobId }),
+  runScan: (jobId: string) => invoke<ScanBundle>("run_scan_job", { jobId }),
+  cancelScan: (jobId: string) => invoke<ScanJob>("cancel_scan_job", { jobId }),
+  attachReport: (projectId: string, reportId: string) => invoke<void>("attach_scan_report", { projectId, reportId }),
+  browserStatus: () => invoke<BrowserSessionStatus>("get_browser_status"),
+  launchBrowser: () => invoke<BrowserSessionStatus>("launch_scan_browser"),
+  exportNovel: (projectId: string) => invoke<string | null>("export_novel", { projectId }),
+};
 
-  if (url === "/api/projects" && method === "GET") {
-    return invoke<T>("list_projects");
-  }
-  if (url === "/api/projects" && method === "POST") {
-    return invoke<T>("create_project", { input: body });
-  }
-
-  const generateMatch = url.match(/^\/api\/projects\/([^/]+)\/generate$/);
-  if (generateMatch && method === "POST") {
-    return invoke<T>("generate_next_step", { projectId: generateMatch[1] });
-  }
-
-  const projectMatch = url.match(/^\/api\/projects\/([^/]+)$/);
-  if (projectMatch && method === "GET") {
-    return invoke<T>("get_project_bundle", { projectId: projectMatch[1] });
-  }
-  if (projectMatch && method === "PATCH") {
-    return invoke<T>("update_project_status", { projectId: projectMatch[1], status: body.status });
-  }
-
-  throw new Error(`桌面端尚未实现接口：${method} ${url}`);
-}
-
-export async function desktopExport(project: StoryProject) {
-  return invoke<string | null>("export_novel", { projectId: project.id });
-}
-
-export async function getDesktopModelSettings() {
-  return invoke<DesktopModelSettings>("get_model_settings");
-}
-
-export async function saveDesktopModelSettings(settings: DesktopModelSettings) {
-  return invoke<ProjectBundle["engine"]>("save_model_settings", { settings });
-}
+export async function getDesktopModelSettings() { return invoke<DesktopModelSettings>("get_model_settings"); }
+export async function saveDesktopModelSettings(settings: DesktopModelSettings) { return invoke<EngineInfo>("save_model_settings", { settings }); }

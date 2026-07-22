@@ -17,6 +17,7 @@ pub struct StoryProject {
     pub progress: i64,
     pub created_at: String,
     pub updated_at: String,
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +49,7 @@ pub struct Chapter {
     pub review_score: i64,
     pub created_at: String,
     pub updated_at: String,
+    pub analysis_status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +110,7 @@ pub struct ProjectBundle {
     pub runs: Vec<GenerationRun>,
     pub issues: Vec<ReviewIssue>,
     pub engine: EngineInfo,
+    pub short_spec: Option<ShortStorySpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +129,238 @@ pub struct CreateProjectInput {
     pub premise: String,
     pub tone: String,
     pub target_words: i64,
+    #[serde(default = "default_project_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub short_spec: Option<CreateShortStoryInput>,
+}
+
+fn default_project_kind() -> String { "long".into() }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateShortStoryInput {
+    pub target_emotion: String,
+    pub point_of_view: String,
+    pub platform_template: String,
+    pub workflow_mode: String,
+    pub section_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortStorySpec {
+    pub project_id: String,
+    pub target_emotion: String,
+    pub point_of_view: String,
+    pub platform_template: String,
+    pub workflow_mode: String,
+    pub section_count: i64,
+    pub core_reversal: String,
+    pub current_section: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateChapterInput {
+    pub title: String,
+    pub outline: String,
+    pub content: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChapterRevision {
+    pub id: String,
+    pub chapter_id: String,
+    pub version: i64,
+    pub title: String,
+    pub outline: String,
+    pub content: String,
+    pub summary: String,
+    pub word_count: i64,
+    pub review_score: i64,
+    pub source: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashItem {
+    pub id: String,
+    pub entity_type: String,
+    pub entity_id: String,
+    pub parent_id: Option<String>,
+    pub display_name: String,
+    pub deleted_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelProfile {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub provider_name: String,
+    pub has_api_key: bool,
+    pub is_default: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveModelProfileInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub provider_name: String,
+    pub api_key: Option<String>,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillDefinition {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub category: String,
+    pub enabled: bool,
+    pub executable: bool,
+    pub active_version_id: String,
+    pub upstream_version: String,
+    pub upstream_commit: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillVersion {
+    pub id: String,
+    pub skill_id: String,
+    pub version: String,
+    pub status: String,
+    pub source: String,
+    pub markdown: String,
+    pub references_json: String,
+    pub parameters_json: String,
+    pub model_profile_id: Option<String>,
+    pub parent_version_id: Option<String>,
+    pub changelog: String,
+    pub checksum: String,
+    pub created_at: String,
+    pub published_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSkillDraftInput {
+    pub skill_id: String,
+    pub version_id: Option<String>,
+    pub markdown: String,
+    pub references_json: String,
+    pub parameters_json: String,
+    pub model_profile_id: Option<String>,
+    pub changelog: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanJob {
+    pub id: String,
+    pub platform: String,
+    pub rank_type: String,
+    pub channel: String,
+    pub sample_limit: i64,
+    pub detail_depth: String,
+    pub status: String,
+    pub progress: i64,
+    pub message: String,
+    pub error: String,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateScanJobInput {
+    pub platform: String,
+    pub rank_type: String,
+    pub channel: String,
+    pub sample_limit: i64,
+    pub detail_depth: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanEntry {
+    pub id: String,
+    pub job_id: String,
+    pub rank: i64,
+    pub book_id: String,
+    pub title: String,
+    pub author: String,
+    pub genre: String,
+    pub status: String,
+    pub word_count: i64,
+    pub metric_name: String,
+    pub metric_value: String,
+    pub tags: Vec<String>,
+    pub intro: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanReport {
+    pub id: String,
+    pub job_id: String,
+    pub title: String,
+    pub content: String,
+    pub quality_status: String,
+    pub valid_count: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanBundle {
+    pub job: ScanJob,
+    pub entries: Vec<ScanEntry>,
+    pub report: Option<ScanReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserSessionStatus {
+    pub status: String,
+    pub chrome_path: String,
+    pub profile_path: String,
+    pub port: i64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillUpdateResult {
+    pub checked: i64,
+    pub created: i64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratedAnalysis {
+    pub summary: String,
+    pub facts: Vec<GeneratedFact>,
+    pub review: GeneratedReview,
+    pub provider: String,
+    pub tokens: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -134,6 +369,7 @@ pub struct StoredModelSettings {
     pub base_url: String,
     pub model: String,
     pub provider_name: String,
+    #[serde(default, skip_serializing)]
     pub api_key: String,
 }
 
@@ -174,4 +410,22 @@ pub struct GeneratedChapter {
     pub review: GeneratedReview,
     pub provider: String,
     pub tokens: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StoredModelSettings;
+
+    #[test]
+    fn stored_settings_never_serialize_the_api_key() {
+        let settings = StoredModelSettings {
+            base_url: "https://example.com/v1".into(),
+            model: "example-model".into(),
+            provider_name: "Example".into(),
+            api_key: "must-not-appear".into(),
+        };
+        let serialized = serde_json::to_string(&settings).expect("serialize settings");
+        assert!(!serialized.contains("must-not-appear"));
+        assert!(!serialized.contains("apiKey"));
+    }
 }

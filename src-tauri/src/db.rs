@@ -1,12 +1,18 @@
 use crate::models::*;
 use chrono::Utc;
+use keyring::{Entry, Error as KeyringError};
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use std::{fs, path::PathBuf, sync::Mutex};
+use std::{collections::HashSet, fs, io::ErrorKind, path::PathBuf, sync::Mutex};
 use uuid::Uuid;
+
+const CREDENTIAL_SERVICE: &str = "com.qinglong.storyassistant";
+const CREDENTIAL_USER: &str = "llm-api-key";
 
 pub struct AppState {
     pub db: Mutex<Connection>,
     pub settings_path: PathBuf,
+    pub app_data_dir: PathBuf,
+    pub cancelled_scan_jobs: Mutex<HashSet<String>>,
 }
 
 pub fn now() -> String {
@@ -21,7 +27,8 @@ pub fn initialize(database_path: PathBuf, settings_path: PathBuf) -> Result<AppS
     if let Some(parent) = database_path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    let connection = Connection::open(database_path).map_err(|error| error.to_string())?;
+    let app_data_dir = database_path.parent().map(PathBuf::from).ok_or_else(|| "应用数据目录无效".to_string())?;
+    let mut connection = Connection::open(database_path).map_err(|error| error.to_string())?;
     connection
         .execute_batch(
             r#"
@@ -68,11 +75,160 @@ pub fn initialize(database_path: PathBuf, settings_path: PathBuf) -> Result<AppS
             "#,
         )
         .map_err(|error| error.to_string())?;
+    apply_migrations(&mut connection)?;
     seed_demo(&connection)?;
+    seed_skill_catalog(&connection)?;
+    migrate_default_model_profile(&connection, &settings_path)?;
+    read_settings(&settings_path)?;
     Ok(AppState {
         db: Mutex::new(connection),
         settings_path,
+        app_data_dir,
+        cancelled_scan_jobs: Mutex::new(HashSet::new()),
     })
+}
+
+fn apply_migrations(connection: &mut Connection) -> Result<(), String> {
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0)).map_err(|error| error.to_string())?;
+    if version >= 2 { return Ok(()); }
+    let transaction = connection.transaction().map_err(|error| error.to_string())?;
+    transaction.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS project_extensions (
+          project_id TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'long',
+          missing_dependency INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS short_story_specs (
+          project_id TEXT PRIMARY KEY, target_emotion TEXT NOT NULL, point_of_view TEXT NOT NULL,
+          platform_template TEXT NOT NULL, workflow_mode TEXT NOT NULL, section_count INTEGER NOT NULL,
+          core_reversal TEXT NOT NULL DEFAULT '', current_section INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS chapter_analysis (
+          chapter_id TEXT PRIMARY KEY, analysis_status TEXT NOT NULL DEFAULT 'current'
+        );
+        CREATE TABLE IF NOT EXISTS chapter_revisions (
+          id TEXT PRIMARY KEY, chapter_id TEXT NOT NULL, version INTEGER NOT NULL,
+          title TEXT NOT NULL, outline TEXT NOT NULL, content TEXT NOT NULL, summary TEXT NOT NULL,
+          word_count INTEGER NOT NULL, review_score INTEGER NOT NULL, source TEXT NOT NULL,
+          created_at TEXT NOT NULL, UNIQUE(chapter_id, version)
+        );
+        CREATE TABLE IF NOT EXISTS trash_items (
+          id TEXT PRIMARY KEY, entity_type TEXT NOT NULL, entity_id TEXT NOT NULL,
+          parent_id TEXT, display_name TEXT NOT NULL, deleted_at TEXT NOT NULL,
+          UNIQUE(entity_type, entity_id)
+        );
+        CREATE TABLE IF NOT EXISTS model_profiles (
+          id TEXT PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL, model TEXT NOT NULL,
+          provider_name TEXT NOT NULL, is_default INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS skills (
+          id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, description TEXT NOT NULL,
+          category TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, executable INTEGER NOT NULL DEFAULT 0,
+          active_version_id TEXT NOT NULL DEFAULT '', upstream_version TEXT NOT NULL,
+          upstream_commit TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS skill_versions (
+          id TEXT PRIMARY KEY, skill_id TEXT NOT NULL, version TEXT NOT NULL, status TEXT NOT NULL,
+          source TEXT NOT NULL, markdown TEXT NOT NULL, references_json TEXT NOT NULL DEFAULT '{}',
+          parameters_json TEXT NOT NULL DEFAULT '{}', model_profile_id TEXT, parent_version_id TEXT,
+          changelog TEXT NOT NULL DEFAULT '', checksum TEXT NOT NULL, created_at TEXT NOT NULL,
+          published_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS scan_jobs (
+          id TEXT PRIMARY KEY, platform TEXT NOT NULL, rank_type TEXT NOT NULL, channel TEXT NOT NULL,
+          sample_limit INTEGER NOT NULL, detail_depth TEXT NOT NULL, status TEXT NOT NULL,
+          progress INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
+          cursor_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS scan_entries (
+          id TEXT PRIMARY KEY, job_id TEXT NOT NULL, rank INTEGER NOT NULL, book_id TEXT NOT NULL DEFAULT '',
+          title TEXT NOT NULL, author TEXT NOT NULL DEFAULT '', genre TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT '', word_count INTEGER NOT NULL DEFAULT 0,
+          metric_name TEXT NOT NULL DEFAULT '', metric_value TEXT NOT NULL DEFAULT '',
+          tags_json TEXT NOT NULL DEFAULT '[]', intro TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '',
+          raw_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE TABLE IF NOT EXISTS scan_reports (
+          id TEXT PRIMARY KEY, job_id TEXT NOT NULL UNIQUE, title TEXT NOT NULL, content TEXT NOT NULL,
+          quality_status TEXT NOT NULL, valid_count INTEGER NOT NULL, skill_version_id TEXT,
+          model_profile_id TEXT, created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS project_research_links (
+          project_id TEXT NOT NULL, report_id TEXT NOT NULL, created_at TEXT NOT NULL,
+          PRIMARY KEY(project_id, report_id)
+        );
+        CREATE INDEX IF NOT EXISTS revisions_chapter_idx ON chapter_revisions(chapter_id, version DESC);
+        CREATE INDEX IF NOT EXISTS trash_deleted_idx ON trash_items(deleted_at DESC);
+        CREATE INDEX IF NOT EXISTS scan_entries_job_idx ON scan_entries(job_id, rank);
+        CREATE INDEX IF NOT EXISTS skill_versions_skill_idx ON skill_versions(skill_id, created_at DESC);
+        INSERT OR IGNORE INTO project_extensions(project_id, kind)
+          SELECT id, 'long' FROM projects;
+        INSERT OR IGNORE INTO chapter_analysis(chapter_id, analysis_status)
+          SELECT id, 'current' FROM chapters;
+        PRAGMA user_version = 2;
+        "#,
+    ).map_err(|error| error.to_string())?;
+    transaction.commit().map_err(|error| error.to_string())
+}
+
+const UPSTREAM_COMMIT: &str = "b1e9ddb1c24dc62bda477daa606baf2967ec6922";
+
+fn seed_skill_catalog(connection: &Connection) -> Result<(), String> {
+    let definitions = [
+        ("browser-cdp", "浏览器 CDP", "浏览器自动化与独立登录态管理", "automation", true, "0.0.0"),
+        ("story", "网文工具箱", "根据意图路由到合适的写作 Skill", "router", false, "0.0.0"),
+        ("story-cover", "小说封面", "根据题材与书名生成封面方案", "media", false, "1.0.0"),
+        ("story-deslop", "去 AI 味", "检测并修正机械表达与模型退化", "quality", false, "1.0.0"),
+        ("story-import", "导入小说", "把已有小说解析为标准项目结构", "utility", false, "1.0.0"),
+        ("story-long-analyze", "长篇拆文", "拆解黄金三章、爽点与节奏", "analysis", false, "1.0.0"),
+        ("story-long-scan", "长篇扫榜", "分析五个平台榜单并输出选题建议", "market", true, "1.0.0"),
+        ("story-long-write", "长篇写作", "故事圣经、大纲、逐章正文与记忆", "writing", true, "1.0.0"),
+        ("story-review", "多视角审稿", "一致性、节奏、人物与平台适配审查", "quality", false, "1.1.0"),
+        ("story-setup", "项目准备", "准备小说项目与运行环境", "utility", false, "1.2.7"),
+        ("story-short-analyze", "短篇拆文", "拆解故事核、情绪线与反转", "analysis", false, "3.0.0"),
+        ("story-short-scan", "短篇扫榜", "分析短篇平台风口", "market", false, "1.0.0"),
+        ("story-short-write", "短篇写作", "从情绪目标、核心反转到完整成稿", "writing", true, "1.0.0"),
+    ];
+    for (slug, name, description, category, executable, version) in definitions {
+        let skill_id = format!("skill_{}", slug.replace('-', "_"));
+        let version_id = format!("{}_builtin_{}", skill_id, version.replace('.', "_"));
+        let markdown = baseline_skill_markdown(slug, name, description);
+        let checksum = format!("builtin:{}:{}", UPSTREAM_COMMIT, slug);
+        connection.execute(
+            "INSERT OR IGNORE INTO skills(id,slug,name,description,category,enabled,executable,active_version_id,upstream_version,upstream_commit) VALUES(?,?,?,?,?,1,?,?,?,?)",
+            params![skill_id, slug, name, description, category, if executable { 1 } else { 0 }, version_id, version, UPSTREAM_COMMIT],
+        ).map_err(|error| error.to_string())?;
+        connection.execute(
+            "INSERT OR IGNORE INTO skill_versions(id,skill_id,version,status,source,markdown,references_json,parameters_json,model_profile_id,parent_version_id,changelog,checksum,created_at,published_at) VALUES(?,?,?,'published','builtin',?,'{}','{}',NULL,NULL,'上游内置基线',?,?,?)",
+            params![version_id, skill_id, version, markdown, checksum, now(), now()],
+        ).map_err(|error| error.to_string())?;
+        connection.execute("UPDATE skills SET active_version_id = CASE WHEN active_version_id = '' THEN ? ELSE active_version_id END WHERE id = ?", params![version_id, skill_id]).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn baseline_skill_markdown(slug: &str, name: &str, description: &str) -> String {
+    let rules = match slug {
+        "story-long-write" => "先故事圣经后全书大纲，再逐章生成。每章必须有主动选择、收益结算、代价与章尾钩子；写后提取人物、伏笔、时间线和世界规则。",
+        "story-short-write" => "先确定目标情绪和一个核心反转，再设计8至16个小节。默认第一人称；开头三句必须有事件钩子；逐节写作并保持情绪递增，完成后检查反转铺垫与AI腔。",
+        "story-long-scan" => "单本排名只提供线索，跨榜单重复模式才算趋势。采集真实榜单，检查数据质量，分析题材、标签、书名、开篇卖点与读者画像，最后输出2至3个含风险和验证动作的选题。",
+        "browser-cdp" => "只使用独立Chrome用户目录；不关闭日常浏览器，不提取默认档案凭据，不绕过验证码。遇到登录或验证时暂停并等待用户处理。",
+        _ => "保持输入、输出和风险边界清晰；所有结构化任务返回可验证结果，未经确认不覆盖用户内容。",
+    };
+    format!("# {}\n\n{}\n\n## 执行原则\n\n{}\n\n来源：worldwonderer/oh-story-claudecode@{}", name, description, rules, UPSTREAM_COMMIT)
+}
+
+fn migrate_default_model_profile(connection: &Connection, settings_path: &PathBuf) -> Result<(), String> {
+    let count: i64 = connection.query_row("SELECT COUNT(*) FROM model_profiles", [], |row| row.get(0)).map_err(|error| error.to_string())?;
+    if count > 0 { return Ok(()); }
+    let settings = read_settings(settings_path)?;
+    let timestamp = now();
+    connection.execute(
+        "INSERT INTO model_profiles(id,name,base_url,model,provider_name,is_default,created_at,updated_at) VALUES('model_default','默认模型',?,?,?,1,?,?)",
+        params![settings.base_url, settings.model, settings.provider_name, timestamp, timestamp],
+    ).map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 fn seed_demo(connection: &Connection) -> Result<(), String> {
@@ -164,22 +320,51 @@ fn seed_demo(connection: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-pub fn read_settings(path: &PathBuf) -> StoredModelSettings {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|content| serde_json::from_str(&content).ok())
-        .unwrap_or_else(|| StoredModelSettings {
-            base_url: "https://api.openai.com/v1".to_string(),
-            ..Default::default()
-        })
+fn credential_entry() -> Result<Entry, String> {
+    Entry::new(CREDENTIAL_SERVICE, CREDENTIAL_USER)
+        .map_err(|error| format!("无法访问系统凭据库：{}", error))
 }
 
-pub fn write_settings(path: &PathBuf, settings: &StoredModelSettings) -> Result<(), String> {
+pub fn read_settings(path: &PathBuf) -> Result<StoredModelSettings, String> {
+    let mut settings = match fs::read_to_string(path) {
+        Ok(content) => serde_json::from_str(&content)
+            .map_err(|error| format!("模型设置文件损坏：{}", error))?,
+        Err(error) if error.kind() == ErrorKind::NotFound => StoredModelSettings {
+            base_url: "https://api.openai.com/v1".to_string(),
+            ..Default::default()
+        },
+        Err(error) => return Err(format!("无法读取模型设置：{}", error)),
+    };
+
+    let legacy_api_key = settings.api_key.clone();
+    match credential_entry()?.get_password() {
+        Ok(api_key) => settings.api_key = api_key,
+        Err(KeyringError::NoEntry) if !legacy_api_key.is_empty() => {
+            credential_entry()?.set_password(&legacy_api_key)
+                .map_err(|error| format!("迁移 API Key 到系统凭据库失败：{}", error))?;
+            settings.api_key = legacy_api_key;
+            write_settings_file(path, &settings)?;
+        }
+        Err(KeyringError::NoEntry) => settings.api_key.clear(),
+        Err(error) => return Err(format!("无法从系统凭据库读取 API Key：{}", error)),
+    }
+    Ok(settings)
+}
+
+fn write_settings_file(path: &PathBuf, settings: &StoredModelSettings) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let content = serde_json::to_string_pretty(settings).map_err(|error| error.to_string())?;
     fs::write(path, content).map_err(|error| error.to_string())
+}
+
+pub fn write_settings(path: &PathBuf, settings: &StoredModelSettings) -> Result<(), String> {
+    if !settings.api_key.is_empty() {
+        credential_entry()?.set_password(&settings.api_key)
+            .map_err(|error| format!("保存 API Key 到系统凭据库失败：{}", error))?;
+    }
+    write_settings_file(path, settings)
 }
 
 pub fn engine_info(settings: &StoredModelSettings) -> EngineInfo {
@@ -200,18 +385,19 @@ fn project_from_row(row: &Row<'_>) -> rusqlite::Result<StoryProject> {
         premise: row.get(4)?, tone: row.get(5)?, target_words: row.get(6)?, total_chapters: row.get(7)?,
         current_chapter: row.get(8)?, stage: row.get(9)?, status: row.get(10)?, progress: row.get(11)?,
         created_at: row.get(12)?, updated_at: row.get(13)?,
+        kind: row.get(14)?,
     })
 }
 
 pub fn list_projects(connection: &Connection) -> Result<Vec<StoryProject>, String> {
-    let mut statement = connection.prepare("SELECT * FROM projects ORDER BY updated_at DESC").map_err(|error| error.to_string())?;
+    let mut statement = connection.prepare("SELECT p.*, COALESCE(e.kind,'long') FROM projects p LEFT JOIN project_extensions e ON e.project_id=p.id WHERE NOT EXISTS (SELECT 1 FROM trash_items t WHERE t.entity_type='project' AND t.entity_id=p.id) ORDER BY p.updated_at DESC").map_err(|error| error.to_string())?;
     let mapped = statement.query_map([], project_from_row).map_err(|error| error.to_string())?;
     let collected = mapped.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
     Ok(collected)
 }
 
 pub fn get_project(connection: &Connection, project_id: &str) -> Result<StoryProject, String> {
-    connection.query_row("SELECT * FROM projects WHERE id = ?", [project_id], project_from_row)
+    connection.query_row("SELECT p.*, COALESCE(e.kind,'long') FROM projects p LEFT JOIN project_extensions e ON e.project_id=p.id WHERE p.id = ? AND NOT EXISTS (SELECT 1 FROM trash_items t WHERE t.entity_type='project' AND t.entity_id=p.id)", [project_id], project_from_row)
         .optional().map_err(|error| error.to_string())?
         .ok_or_else(|| "小说项目不存在".to_string())
 }
@@ -219,7 +405,7 @@ pub fn get_project(connection: &Connection, project_id: &str) -> Result<StoryPro
 pub fn get_bundle(connection: &Connection, project_id: &str, engine: EngineInfo) -> Result<ProjectBundle, String> {
     let project = get_project(connection, project_id)?;
     let artifacts = {
-        let mut statement = connection.prepare("SELECT * FROM artifacts WHERE project_id = ? ORDER BY updated_at DESC").map_err(|error| error.to_string())?;
+        let mut statement = connection.prepare("SELECT * FROM artifacts a WHERE project_id = ? AND NOT EXISTS (SELECT 1 FROM trash_items t WHERE t.entity_type='artifact' AND t.entity_id=a.id) ORDER BY updated_at DESC").map_err(|error| error.to_string())?;
         let mapped = statement.query_map([project_id], |row| Ok(StoryArtifact {
             id: row.get(0)?, project_id: row.get(1)?, kind: row.get(2)?, title: row.get(3)?, content: row.get(4)?,
             version: row.get(5)?, locked: row.get::<_, i64>(6)? != 0, created_at: row.get(7)?, updated_at: row.get(8)?,
@@ -227,16 +413,17 @@ pub fn get_bundle(connection: &Connection, project_id: &str, engine: EngineInfo)
         mapped.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?
     };
     let chapters = {
-        let mut statement = connection.prepare("SELECT * FROM chapters WHERE project_id = ? ORDER BY chapter_no").map_err(|error| error.to_string())?;
+        let mut statement = connection.prepare("SELECT c.*, COALESCE(a.analysis_status,'current') FROM chapters c LEFT JOIN chapter_analysis a ON a.chapter_id=c.id WHERE c.project_id = ? AND NOT EXISTS (SELECT 1 FROM trash_items t WHERE t.entity_type='chapter' AND t.entity_id=c.id) ORDER BY c.chapter_no").map_err(|error| error.to_string())?;
         let mapped = statement.query_map([project_id], |row| Ok(Chapter {
             id: row.get(0)?, project_id: row.get(1)?, chapter_no: row.get(2)?, title: row.get(3)?, outline: row.get(4)?,
             content: row.get(5)?, summary: row.get(6)?, status: row.get(7)?, word_count: row.get(8)?, review_score: row.get(9)?,
             created_at: row.get(10)?, updated_at: row.get(11)?,
+            analysis_status: row.get(12)?,
         })).map_err(|error| error.to_string())?;
         mapped.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?
     };
     let memory = {
-        let mut statement = connection.prepare("SELECT * FROM memory_items WHERE project_id = ? ORDER BY importance DESC, chapter_no DESC LIMIT 60").map_err(|error| error.to_string())?;
+        let mut statement = connection.prepare("SELECT * FROM memory_items m WHERE project_id = ? AND NOT EXISTS (SELECT 1 FROM trash_items t WHERE t.entity_type='memory' AND t.entity_id=m.id) ORDER BY importance DESC, chapter_no DESC LIMIT 60").map_err(|error| error.to_string())?;
         let mapped = statement.query_map([project_id], |row| Ok(MemoryItem {
             id: row.get(0)?, project_id: row.get(1)?, chapter_no: row.get(2)?, r#type: row.get(3)?, title: row.get(4)?,
             content: row.get(5)?, state: row.get(6)?, importance: row.get(7)?, created_at: row.get(8)?,
@@ -244,7 +431,7 @@ pub fn get_bundle(connection: &Connection, project_id: &str, engine: EngineInfo)
         mapped.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?
     };
     let runs = {
-        let mut statement = connection.prepare("SELECT * FROM generation_runs WHERE project_id = ? ORDER BY created_at DESC LIMIT 20").map_err(|error| error.to_string())?;
+        let mut statement = connection.prepare("SELECT * FROM generation_runs r WHERE project_id = ? AND NOT EXISTS (SELECT 1 FROM trash_items t WHERE t.entity_type='run' AND t.entity_id=r.id) ORDER BY created_at DESC LIMIT 20").map_err(|error| error.to_string())?;
         let mapped = statement.query_map([project_id], |row| Ok(GenerationRun {
             id: row.get(0)?, project_id: row.get(1)?, stage: row.get(2)?, status: row.get(3)?, provider: row.get(4)?,
             message: row.get(5)?, tokens: row.get(6)?, created_at: row.get(7)?, finished_at: row.get(8)?,
@@ -252,14 +439,21 @@ pub fn get_bundle(connection: &Connection, project_id: &str, engine: EngineInfo)
         mapped.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?
     };
     let issues = {
-        let mut statement = connection.prepare("SELECT * FROM review_issues WHERE project_id = ? ORDER BY created_at DESC LIMIT 20").map_err(|error| error.to_string())?;
+        let mut statement = connection.prepare("SELECT * FROM review_issues i WHERE project_id = ? AND NOT EXISTS (SELECT 1 FROM trash_items t WHERE t.entity_type='issue' AND t.entity_id=i.id) ORDER BY created_at DESC LIMIT 20").map_err(|error| error.to_string())?;
         let mapped = statement.query_map([project_id], |row| Ok(ReviewIssue {
             id: row.get(0)?, project_id: row.get(1)?, chapter_no: row.get(2)?, severity: row.get(3)?, category: row.get(4)?,
             message: row.get(5)?, status: row.get(6)?, created_at: row.get(7)?,
         })).map_err(|error| error.to_string())?;
         mapped.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?
     };
-    Ok(ProjectBundle { project, artifacts, chapters, memory, runs, issues, engine })
+    let short_spec = if project.kind == "short" {
+        connection.query_row(
+            "SELECT project_id,target_emotion,point_of_view,platform_template,workflow_mode,section_count,core_reversal,current_section FROM short_story_specs WHERE project_id=?",
+            [project_id],
+            |row| Ok(ShortStorySpec { project_id: row.get(0)?, target_emotion: row.get(1)?, point_of_view: row.get(2)?, platform_template: row.get(3)?, workflow_mode: row.get(4)?, section_count: row.get(5)?, core_reversal: row.get(6)?, current_section: row.get(7)? })
+        ).optional().map_err(|error| error.to_string())?
+    } else { None };
+    Ok(ProjectBundle { project, artifacts, chapters, memory, runs, issues, engine, short_spec })
 }
 
 pub fn create_project(connection: &Connection, input: CreateProjectInput) -> Result<String, String> {
@@ -267,12 +461,22 @@ pub fn create_project(connection: &Connection, input: CreateProjectInput) -> Res
     if input.premise.trim().chars().count() < 12 { return Err("请用至少 12 个字描述故事创意".to_string()); }
     let project_id = new_id("project");
     let timestamp = now();
-    let target_words = input.target_words.clamp(60_000, 2_000_000);
-    let total_chapters = (target_words / 2500).max(24);
+    let kind = if input.kind == "short" { "short" } else { "long" };
+    let target_words = if kind == "short" { input.target_words.clamp(8_000, 30_000) } else { input.target_words.clamp(60_000, 2_000_000) };
+    let total_chapters = if kind == "short" { input.short_spec.as_ref().map(|item| item.section_count.clamp(8, 20)).unwrap_or(10) } else { (target_words / 2500).max(24) };
+    let stage = if kind == "short" { "short_concept" } else { "setup" };
     connection.execute(
-        "INSERT INTO projects VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'setup', 'ready', 4, ?, ?)",
-        params![project_id, input.title, input.genre, input.platform, input.premise, input.tone, target_words, total_chapters, timestamp, timestamp],
+        "INSERT INTO projects(id,title,genre,platform,premise,tone,target_words,total_chapters,current_chapter,stage,status,progress,created_at,updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'ready', 4, ?, ?)",
+        params![project_id, input.title, input.genre, input.platform, input.premise, input.tone, target_words, total_chapters, stage, timestamp, timestamp],
     ).map_err(|error| error.to_string())?;
+    connection.execute("INSERT INTO project_extensions(project_id,kind,missing_dependency) VALUES(?,?,0)", params![project_id, kind]).map_err(|error| error.to_string())?;
+    if kind == "short" {
+        let spec = input.short_spec.ok_or_else(|| "短篇项目缺少创作设置".to_string())?;
+        connection.execute(
+            "INSERT INTO short_story_specs(project_id,target_emotion,point_of_view,platform_template,workflow_mode,section_count,core_reversal,current_section) VALUES(?,?,?,?,?,?,'',0)",
+            params![project_id, spec.target_emotion, spec.point_of_view, spec.platform_template, spec.workflow_mode, total_chapters],
+        ).map_err(|error| error.to_string())?;
+    }
     Ok(project_id)
 }
 
@@ -301,12 +505,20 @@ pub fn upsert_chapter_plan(connection: &Connection, project_id: &str, chapter_no
     Ok(())
 }
 
+pub fn update_short_story_progress(connection: &Connection, project_id: &str, core_reversal: Option<&str>, current_section: Option<i64>) -> Result<(), String> {
+    let spec = connection.query_row("SELECT core_reversal,current_section FROM short_story_specs WHERE project_id=?", [project_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))).optional().map_err(|error| error.to_string())?.ok_or_else(|| "短篇设置不存在".to_string())?;
+    connection.execute("UPDATE short_story_specs SET core_reversal=?,current_section=? WHERE project_id=?", params![core_reversal.unwrap_or(&spec.0), current_section.unwrap_or(spec.1), project_id]).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 pub fn save_generated_chapter(connection: &Connection, project_id: &str, chapter_no: i64, generated: &GeneratedChapter) -> Result<(), String> {
     let word_count = generated.content.chars().filter(|character| !character.is_whitespace()).count() as i64;
     connection.execute(
         "UPDATE chapters SET title = ?, content = ?, summary = ?, status = 'complete', word_count = ?, review_score = ?, updated_at = ? WHERE project_id = ? AND chapter_no = ?",
         params![generated.title, generated.content, generated.summary, word_count, generated.review.score, now(), project_id, chapter_no],
     ).map_err(|error| error.to_string())?;
+    let saved = chapter_from_id(connection, &connection.query_row("SELECT id FROM chapters WHERE project_id=? AND chapter_no=?", params![project_id, chapter_no], |row| row.get::<_, String>(0)).map_err(|error| error.to_string())?)?;
+    snapshot_chapter(connection, &saved, "generated")?;
     for fact in &generated.facts {
         connection.execute(
             "INSERT INTO memory_items VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)",
@@ -340,9 +552,397 @@ pub fn finish_run(connection: &Connection, run_id: &str, message: &str, tokens: 
 
 pub fn export_text(connection: &Connection, project_id: &str) -> Result<(String, String), String> {
     let project = get_project(connection, project_id)?;
-    let mut statement = connection.prepare("SELECT chapter_no, title, content FROM chapters WHERE project_id = ? AND status = 'complete' ORDER BY chapter_no").map_err(|error| error.to_string())?;
+    let mut statement = connection.prepare("SELECT chapter_no, title, content FROM chapters c WHERE project_id = ? AND status = 'complete' AND NOT EXISTS (SELECT 1 FROM trash_items t WHERE t.entity_type='chapter' AND t.entity_id=c.id) ORDER BY chapter_no").map_err(|error| error.to_string())?;
     let chapters = statement.query_map([project_id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))
         .map_err(|error| error.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
-    let body = chapters.into_iter().map(|(number, title, content)| format!("第{}章 {}\n\n{}", number, title, content)).collect::<Vec<_>>().join("\n\n\n");
+    let unit = if project.kind == "short" { "节" } else { "章" };
+    let body = chapters.into_iter().map(|(number, title, content)| format!("第{}{} {}\n\n{}", number, unit, title, content)).collect::<Vec<_>>().join("\n\n\n");
     Ok((project.title.clone(), format!("《{}》\n\n{}", project.title, body)))
+}
+
+fn chapter_from_id(connection: &Connection, chapter_id: &str) -> Result<Chapter, String> {
+    connection.query_row(
+        "SELECT c.*, COALESCE(a.analysis_status,'current') FROM chapters c LEFT JOIN chapter_analysis a ON a.chapter_id=c.id WHERE c.id=?",
+        [chapter_id],
+        |row| Ok(Chapter { id: row.get(0)?, project_id: row.get(1)?, chapter_no: row.get(2)?, title: row.get(3)?, outline: row.get(4)?, content: row.get(5)?, summary: row.get(6)?, status: row.get(7)?, word_count: row.get(8)?, review_score: row.get(9)?, created_at: row.get(10)?, updated_at: row.get(11)?, analysis_status: row.get(12)? })
+    ).optional().map_err(|error| error.to_string())?.ok_or_else(|| "章节不存在".to_string())
+}
+
+pub fn get_chapter(connection: &Connection, chapter_id: &str) -> Result<Chapter, String> {
+    chapter_from_id(connection, chapter_id)
+}
+
+fn snapshot_chapter(connection: &Connection, chapter: &Chapter, source: &str) -> Result<(), String> {
+    let version: i64 = connection.query_row("SELECT COALESCE(MAX(version),0)+1 FROM chapter_revisions WHERE chapter_id=?", [chapter.id.as_str()], |row| row.get(0)).map_err(|error| error.to_string())?;
+    connection.execute(
+        "INSERT INTO chapter_revisions(id,chapter_id,version,title,outline,content,summary,word_count,review_score,source,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        params![new_id("revision"), chapter.id, version, chapter.title, chapter.outline, chapter.content, chapter.summary, chapter.word_count, chapter.review_score, source, now()],
+    ).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+pub fn update_chapter(connection: &mut Connection, chapter_id: &str, input: UpdateChapterInput) -> Result<String, String> {
+    if input.title.trim().is_empty() { return Err("章节标题不能为空".into()); }
+    let transaction = connection.transaction().map_err(|error| error.to_string())?;
+    let current = chapter_from_id(&transaction, chapter_id)?;
+    let word_count = input.content.chars().filter(|character| !character.is_whitespace()).count() as i64;
+    let content_changed = input.content != current.content;
+    transaction.execute(
+        "UPDATE chapters SET title=?,outline=?,content=?,summary=?,word_count=?,updated_at=? WHERE id=?",
+        params![input.title.trim(), input.outline.trim(), input.content, input.summary, word_count, now(), chapter_id],
+    ).map_err(|error| error.to_string())?;
+    let saved = chapter_from_id(&transaction, chapter_id)?;
+    snapshot_chapter(&transaction, &saved, "manual_edit")?;
+    transaction.execute(
+        "INSERT INTO chapter_analysis(chapter_id,analysis_status) VALUES(?,?) ON CONFLICT(chapter_id) DO UPDATE SET analysis_status=excluded.analysis_status",
+        params![chapter_id, if content_changed { "stale" } else { current.analysis_status.as_str() }],
+    ).map_err(|error| error.to_string())?;
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(current.project_id)
+}
+
+pub fn list_chapter_revisions(connection: &Connection, chapter_id: &str) -> Result<Vec<ChapterRevision>, String> {
+    let mut statement = connection.prepare("SELECT id,chapter_id,version,title,outline,content,summary,word_count,review_score,source,created_at FROM chapter_revisions WHERE chapter_id=? ORDER BY version DESC").map_err(|error| error.to_string())?;
+    let mapped = statement.query_map([chapter_id], |row| Ok(ChapterRevision { id: row.get(0)?, chapter_id: row.get(1)?, version: row.get(2)?, title: row.get(3)?, outline: row.get(4)?, content: row.get(5)?, summary: row.get(6)?, word_count: row.get(7)?, review_score: row.get(8)?, source: row.get(9)?, created_at: row.get(10)? })).map_err(|error| error.to_string())?;
+    mapped.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+}
+
+pub fn restore_chapter_revision(connection: &mut Connection, chapter_id: &str, revision_id: &str) -> Result<String, String> {
+    let transaction = connection.transaction().map_err(|error| error.to_string())?;
+    let current = chapter_from_id(&transaction, chapter_id)?;
+    let revision = transaction.query_row(
+        "SELECT title,outline,content,summary,word_count,review_score FROM chapter_revisions WHERE id=? AND chapter_id=?",
+        params![revision_id, chapter_id],
+        |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,i64>(4)?,row.get::<_,i64>(5)?))
+    ).optional().map_err(|error| error.to_string())?.ok_or_else(|| "章节版本不存在".to_string())?;
+    transaction.execute("UPDATE chapters SET title=?,outline=?,content=?,summary=?,word_count=?,review_score=?,updated_at=? WHERE id=?", params![revision.0,revision.1,revision.2,revision.3,revision.4,revision.5,now(),chapter_id]).map_err(|error| error.to_string())?;
+    let restored = chapter_from_id(&transaction, chapter_id)?;
+    snapshot_chapter(&transaction, &restored, "restored")?;
+    transaction.execute("INSERT INTO chapter_analysis(chapter_id,analysis_status) VALUES(?,'stale') ON CONFLICT(chapter_id) DO UPDATE SET analysis_status='stale'", [chapter_id]).map_err(|error| error.to_string())?;
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(current.project_id)
+}
+
+pub fn save_chapter_analysis(connection: &mut Connection, chapter_id: &str, analysis: &GeneratedAnalysis) -> Result<String, String> {
+    let transaction = connection.transaction().map_err(|error| error.to_string())?;
+    let chapter = chapter_from_id(&transaction, chapter_id)?;
+    transaction.execute("DELETE FROM memory_items WHERE project_id=? AND chapter_no=?", params![chapter.project_id, chapter.chapter_no]).map_err(|error| error.to_string())?;
+    transaction.execute("DELETE FROM review_issues WHERE project_id=? AND chapter_no=?", params![chapter.project_id, chapter.chapter_no]).map_err(|error| error.to_string())?;
+    for fact in &analysis.facts {
+        transaction.execute(
+            "INSERT INTO memory_items VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)",
+            params![new_id("memory"), chapter.project_id, chapter.chapter_no, fact.r#type, fact.title, fact.content, fact.importance, now()],
+        ).map_err(|error| error.to_string())?;
+    }
+    let severity = if analysis.review.score >= 90 { "提示" } else if analysis.review.score >= 80 { "低" } else { "中" };
+    transaction.execute(
+        "INSERT INTO review_issues VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        params![new_id("issue"), chapter.project_id, chapter.chapter_no, severity, analysis.review.category, analysis.review.note, if analysis.review.score >= 80 { "resolved" } else { "open" }, now()],
+    ).map_err(|error| error.to_string())?;
+    transaction.execute("UPDATE chapters SET summary=?,review_score=?,updated_at=? WHERE id=?", params![analysis.summary, analysis.review.score, now(), chapter_id]).map_err(|error| error.to_string())?;
+    transaction.execute("INSERT INTO chapter_analysis(chapter_id,analysis_status) VALUES(?,'current') ON CONFLICT(chapter_id) DO UPDATE SET analysis_status='current'", [chapter_id]).map_err(|error| error.to_string())?;
+    let saved = chapter_from_id(&transaction, chapter_id)?;
+    snapshot_chapter(&transaction, &saved, "reanalyzed")?;
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(chapter.project_id)
+}
+
+fn entity_info(connection: &Connection, entity_type: &str, entity_id: &str) -> Result<(String, Option<String>), String> {
+    match entity_type {
+        "project" => connection.query_row("SELECT title,NULL FROM projects WHERE id=?", [entity_id], |row| Ok((row.get(0)?, row.get(1)?))),
+        "chapter" => connection.query_row("SELECT '第'||chapter_no||'章 '||title,project_id FROM chapters WHERE id=?", [entity_id], |row| Ok((row.get(0)?, row.get(1)?))),
+        "artifact" => connection.query_row("SELECT title,project_id FROM artifacts WHERE id=?", [entity_id], |row| Ok((row.get(0)?, row.get(1)?))),
+        "memory" => connection.query_row("SELECT title,project_id FROM memory_items WHERE id=?", [entity_id], |row| Ok((row.get(0)?, row.get(1)?))),
+        "issue" => connection.query_row("SELECT category||'：'||message,project_id FROM review_issues WHERE id=?", [entity_id], |row| Ok((row.get(0)?, row.get(1)?))),
+        "run" => connection.query_row("SELECT stage||'：'||message,project_id FROM generation_runs WHERE id=?", [entity_id], |row| Ok((row.get(0)?, row.get(1)?))),
+        "scan_job" => connection.query_row("SELECT platform||' '||rank_type,NULL FROM scan_jobs WHERE id=?", [entity_id], |row| Ok((row.get(0)?, row.get(1)?))),
+        "scan_report" => connection.query_row("SELECT title,job_id FROM scan_reports WHERE id=?", [entity_id], |row| Ok((row.get(0)?, row.get(1)?))),
+        "skill_version" => connection.query_row("SELECT version,skill_id FROM skill_versions WHERE id=?", [entity_id], |row| Ok((row.get(0)?, row.get(1)?))),
+        "model_profile" => connection.query_row("SELECT name,NULL FROM model_profiles WHERE id=?", [entity_id], |row| Ok((row.get(0)?, row.get(1)?))),
+        _ => return Err("不支持删除该类型".into()),
+    }.optional().map_err(|error| error.to_string())?.ok_or_else(|| "要删除的对象不存在".to_string())
+}
+
+pub fn soft_delete(connection: &Connection, entity_type: &str, entity_id: &str) -> Result<(), String> {
+    if entity_type == "skill_version" {
+        let source: String = connection.query_row("SELECT source FROM skill_versions WHERE id=?", [entity_id], |row| row.get(0)).map_err(|error| error.to_string())?;
+        if source == "builtin" { return Err("内置 Skill 基线不能删除，可以停用该 Skill".into()); }
+        let active: i64 = connection.query_row("SELECT COUNT(*) FROM skills WHERE active_version_id=?", [entity_id], |row| row.get(0)).map_err(|error| error.to_string())?;
+        if active > 0 { return Err("当前版本正在使用，请先激活其他版本".into()); }
+    }
+    if entity_type == "scan_job" {
+        let status: String = connection.query_row("SELECT status FROM scan_jobs WHERE id=?", [entity_id], |row| row.get(0)).map_err(|error| error.to_string())?;
+        if status == "running" { return Err("请先取消正在运行的扫榜任务".into()); }
+    }
+    if entity_type == "model_profile" {
+        let refs: i64 = connection.query_row("SELECT COUNT(*) FROM skill_versions WHERE model_profile_id=?", [entity_id], |row| row.get(0)).map_err(|error| error.to_string())?;
+        if refs > 0 { return Err("模型档案仍被 Skill 版本引用，请先重新绑定".into()); }
+    }
+    let (display_name, parent_id) = entity_info(connection, entity_type, entity_id)?;
+    connection.execute("INSERT INTO trash_items(id,entity_type,entity_id,parent_id,display_name,deleted_at) VALUES(?,?,?,?,?,?) ON CONFLICT(entity_type,entity_id) DO UPDATE SET deleted_at=excluded.deleted_at", params![new_id("trash"),entity_type,entity_id,parent_id,display_name,now()]).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+pub fn list_trash(connection: &Connection) -> Result<Vec<TrashItem>, String> {
+    let mut statement = connection.prepare("SELECT id,entity_type,entity_id,parent_id,display_name,deleted_at FROM trash_items ORDER BY deleted_at DESC").map_err(|error| error.to_string())?;
+    let mapped = statement.query_map([], |row| Ok(TrashItem { id: row.get(0)?, entity_type: row.get(1)?, entity_id: row.get(2)?, parent_id: row.get(3)?, display_name: row.get(4)?, deleted_at: row.get(5)? })).map_err(|error| error.to_string())?;
+    mapped.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+}
+
+pub fn restore_trash(connection: &Connection, trash_id: &str) -> Result<(), String> {
+    let affected = connection.execute("DELETE FROM trash_items WHERE id=?", [trash_id]).map_err(|error| error.to_string())?;
+    if affected == 0 { return Err("回收站项目不存在".into()); }
+    Ok(())
+}
+
+fn permanent_delete_entity(connection: &Connection, entity_type: &str, entity_id: &str) -> Result<(), String> {
+    match entity_type {
+        "project" => {
+            connection.execute("DELETE FROM chapter_revisions WHERE chapter_id IN (SELECT id FROM chapters WHERE project_id=?)", [entity_id]).map_err(|error| error.to_string())?;
+            for table in ["chapter_analysis","chapters","artifacts","memory_items","generation_runs","review_issues","short_story_specs","project_extensions","project_research_links"] {
+                let sql = if table == "chapter_analysis" { "DELETE FROM chapter_analysis WHERE chapter_id IN (SELECT id FROM chapters WHERE project_id=?)".to_string() } else { format!("DELETE FROM {} WHERE project_id=?", table) };
+                connection.execute(&sql, [entity_id]).map_err(|error| error.to_string())?;
+            }
+            connection.execute("DELETE FROM projects WHERE id=?", [entity_id]).map_err(|error| error.to_string())?;
+        }
+        "chapter" => {
+            connection.execute("DELETE FROM chapter_revisions WHERE chapter_id=?", [entity_id]).map_err(|error| error.to_string())?;
+            connection.execute("DELETE FROM chapter_analysis WHERE chapter_id=?", [entity_id]).map_err(|error| error.to_string())?;
+            connection.execute("DELETE FROM chapters WHERE id=?", [entity_id]).map_err(|error| error.to_string())?;
+        }
+        "artifact" => { connection.execute("DELETE FROM artifacts WHERE id=?", [entity_id]).map_err(|error| error.to_string())?; }
+        "memory" => { connection.execute("DELETE FROM memory_items WHERE id=?", [entity_id]).map_err(|error| error.to_string())?; }
+        "issue" => { connection.execute("DELETE FROM review_issues WHERE id=?", [entity_id]).map_err(|error| error.to_string())?; }
+        "run" => { connection.execute("DELETE FROM generation_runs WHERE id=?", [entity_id]).map_err(|error| error.to_string())?; }
+        "scan_job" => {
+            connection.execute("DELETE FROM project_research_links WHERE report_id IN (SELECT id FROM scan_reports WHERE job_id=?)", [entity_id]).map_err(|error| error.to_string())?;
+            connection.execute("DELETE FROM scan_entries WHERE job_id=?", [entity_id]).map_err(|error| error.to_string())?;
+            connection.execute("DELETE FROM scan_reports WHERE job_id=?", [entity_id]).map_err(|error| error.to_string())?;
+            connection.execute("DELETE FROM scan_jobs WHERE id=?", [entity_id]).map_err(|error| error.to_string())?;
+        }
+        "scan_report" => { connection.execute("DELETE FROM project_research_links WHERE report_id=?", [entity_id]).map_err(|error| error.to_string())?; connection.execute("DELETE FROM scan_reports WHERE id=?", [entity_id]).map_err(|error| error.to_string())?; }
+        "skill_version" => { connection.execute("DELETE FROM skill_versions WHERE id=? AND source!='builtin'", [entity_id]).map_err(|error| error.to_string())?; }
+        "model_profile" => { connection.execute("DELETE FROM model_profiles WHERE id=?", [entity_id]).map_err(|error| error.to_string())?; }
+        _ => return Err("不支持永久删除该类型".into()),
+    }
+    Ok(())
+}
+
+pub fn permanent_delete_trash(connection: &mut Connection, trash_id: &str) -> Result<(), String> {
+    let transaction = connection.transaction().map_err(|error| error.to_string())?;
+    let (entity_type, entity_id): (String,String) = transaction.query_row("SELECT entity_type,entity_id FROM trash_items WHERE id=?", [trash_id], |row| Ok((row.get(0)?,row.get(1)?))).optional().map_err(|error| error.to_string())?.ok_or_else(|| "回收站项目不存在".to_string())?;
+    permanent_delete_entity(&transaction, &entity_type, &entity_id)?;
+    transaction.execute("DELETE FROM trash_items WHERE entity_type=? AND entity_id=?", params![entity_type,entity_id]).map_err(|error| error.to_string())?;
+    transaction.commit().map_err(|error| error.to_string())?;
+    if entity_type == "model_profile" {
+        if let Ok(entry) = profile_credential_entry(&entity_id) {
+            let _ = entry.delete_credential();
+        }
+    }
+    Ok(())
+}
+
+pub fn empty_trash(connection: &mut Connection) -> Result<(), String> {
+    let items = list_trash(connection)?;
+    for item in items { permanent_delete_trash(connection, &item.id)?; }
+    Ok(())
+}
+
+fn profile_credential_entry(profile_id: &str) -> Result<Entry, String> {
+    Entry::new(CREDENTIAL_SERVICE, &format!("model-profile:{}", profile_id)).map_err(|error| format!("无法访问系统凭据库：{}", error))
+}
+
+fn profile_has_key(profile_id: &str) -> bool {
+    profile_credential_entry(profile_id).and_then(|entry| entry.get_password().map_err(|error| error.to_string())).map(|value| !value.is_empty()).unwrap_or(false)
+}
+
+pub fn list_model_profiles(connection: &Connection) -> Result<Vec<ModelProfile>, String> {
+    let mut statement = connection.prepare("SELECT id,name,base_url,model,provider_name,is_default,created_at,updated_at FROM model_profiles p WHERE NOT EXISTS (SELECT 1 FROM trash_items t WHERE t.entity_type='model_profile' AND t.entity_id=p.id) ORDER BY is_default DESC,name").map_err(|error| error.to_string())?;
+    let rows = statement.query_map([], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,String>(4)?,row.get::<_,i64>(5)?,row.get::<_,String>(6)?,row.get::<_,String>(7)?))).map_err(|error| error.to_string())?;
+    rows.map(|row| row.map(|value| ModelProfile { id: value.0.clone(), name: value.1, base_url: value.2, model: value.3, provider_name: value.4, has_api_key: profile_has_key(&value.0) || (value.0 == "model_default" && credential_entry().and_then(|entry| entry.get_password().map_err(|error| error.to_string())).is_ok()), is_default: value.5 != 0, created_at: value.6, updated_at: value.7 })).collect::<Result<Vec<_>,_>>().map_err(|error| error.to_string())
+}
+
+pub fn save_model_profile(connection: &mut Connection, input: SaveModelProfileInput) -> Result<ModelProfile, String> {
+    if input.name.trim().is_empty() { return Err("模型档案名称不能为空".into()); }
+    let id = input.id.unwrap_or_else(|| new_id("model"));
+    let timestamp = now();
+    let transaction = connection.transaction().map_err(|error| error.to_string())?;
+    if input.is_default { transaction.execute("UPDATE model_profiles SET is_default=0", []).map_err(|error| error.to_string())?; }
+    transaction.execute(
+        "INSERT INTO model_profiles(id,name,base_url,model,provider_name,is_default,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,base_url=excluded.base_url,model=excluded.model,provider_name=excluded.provider_name,is_default=excluded.is_default,updated_at=excluded.updated_at",
+        params![id,input.name.trim(),if input.base_url.trim().is_empty(){"https://api.openai.com/v1"}else{input.base_url.trim().trim_end_matches('/')},input.model.trim(),input.provider_name.trim(),if input.is_default{1}else{0},timestamp,timestamp]
+    ).map_err(|error| error.to_string())?;
+    transaction.execute("DELETE FROM trash_items WHERE entity_type='model_profile' AND entity_id=?", [id.as_str()]).map_err(|error| error.to_string())?;
+    transaction.commit().map_err(|error| error.to_string())?;
+    if let Some(api_key) = input.api_key.filter(|value| !value.trim().is_empty()) { profile_credential_entry(&id)?.set_password(api_key.trim()).map_err(|error| format!("保存 API Key 失败：{}",error))?; }
+    list_model_profiles(connection)?.into_iter().find(|profile| profile.id == id).ok_or_else(|| "模型档案保存失败".to_string())
+}
+
+pub fn settings_for_profile(connection: &Connection, profile_id: Option<&str>, settings_path: &PathBuf) -> Result<StoredModelSettings, String> {
+    let profile = if let Some(id) = profile_id {
+        connection.query_row("SELECT id,base_url,model,provider_name FROM model_profiles WHERE id=?", [id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?))).optional().map_err(|error| error.to_string())?
+    } else {
+        connection.query_row("SELECT id,base_url,model,provider_name FROM model_profiles ORDER BY is_default DESC,created_at LIMIT 1", [], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?))).optional().map_err(|error| error.to_string())?
+    };
+    let Some((id,base_url,model,provider_name)) = profile else { return read_settings(settings_path); };
+    let api_key = match profile_credential_entry(&id)?.get_password() {
+        Ok(value) => value,
+        Err(KeyringError::NoEntry) if id == "model_default" => read_settings(settings_path)?.api_key,
+        Err(KeyringError::NoEntry) => String::new(),
+        Err(error) => return Err(format!("读取模型凭据失败：{}",error)),
+    };
+    Ok(StoredModelSettings { base_url, model, provider_name, api_key })
+}
+
+pub fn settings_for_skill(connection: &Connection, slug: &str, settings_path: &PathBuf) -> Result<(StoredModelSettings, String, String), String> {
+    let data = connection.query_row(
+        "SELECT v.model_profile_id,v.markdown,v.parameters_json FROM skills s JOIN skill_versions v ON v.id=s.active_version_id WHERE s.slug=? AND s.enabled=1",
+        [slug], |row| Ok((row.get::<_,Option<String>>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?))
+    ).optional().map_err(|error| error.to_string())?.ok_or_else(|| format!("Skill {} 未启用或没有活动版本",slug))?;
+    Ok((settings_for_profile(connection,data.0.as_deref(),settings_path)?,data.1,data.2))
+}
+
+fn version_from_row(row: &Row<'_>) -> rusqlite::Result<SkillVersion> {
+    Ok(SkillVersion { id: row.get(0)?, skill_id: row.get(1)?, version: row.get(2)?, status: row.get(3)?, source: row.get(4)?, markdown: row.get(5)?, references_json: row.get(6)?, parameters_json: row.get(7)?, model_profile_id: row.get(8)?, parent_version_id: row.get(9)?, changelog: row.get(10)?, checksum: row.get(11)?, created_at: row.get(12)?, published_at: row.get(13)? })
+}
+
+pub fn list_skills(connection: &Connection) -> Result<Vec<SkillDefinition>, String> {
+    let mut statement = connection.prepare("SELECT id,slug,name,description,category,enabled,executable,active_version_id,upstream_version,upstream_commit FROM skills ORDER BY category,name").map_err(|error| error.to_string())?;
+    let mapped = statement.query_map([], |row| Ok(SkillDefinition { id: row.get(0)?, slug: row.get(1)?, name: row.get(2)?, description: row.get(3)?, category: row.get(4)?, enabled: row.get::<_,i64>(5)? != 0, executable: row.get::<_,i64>(6)? != 0, active_version_id: row.get(7)?, upstream_version: row.get(8)?, upstream_commit: row.get(9)? })).map_err(|error| error.to_string())?;
+    mapped.collect::<Result<Vec<_>,_>>().map_err(|error| error.to_string())
+}
+
+pub fn list_skill_versions(connection: &Connection, skill_id: &str) -> Result<Vec<SkillVersion>, String> {
+    let mut statement = connection.prepare("SELECT id,skill_id,version,status,source,markdown,references_json,parameters_json,model_profile_id,parent_version_id,changelog,checksum,created_at,published_at FROM skill_versions v WHERE skill_id=? AND NOT EXISTS (SELECT 1 FROM trash_items t WHERE t.entity_type='skill_version' AND t.entity_id=v.id) ORDER BY created_at DESC").map_err(|error| error.to_string())?;
+    let mapped = statement.query_map([skill_id], version_from_row).map_err(|error| error.to_string())?;
+    mapped.collect::<Result<Vec<_>,_>>().map_err(|error| error.to_string())
+}
+
+fn content_checksum(markdown: &str, references_json: &str, parameters_json: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    markdown.hash(&mut hasher); references_json.hash(&mut hasher); parameters_json.hash(&mut hasher);
+    format!("{:016x}",hasher.finish())
+}
+
+pub fn save_skill_draft(connection: &Connection, input: SaveSkillDraftInput) -> Result<SkillVersion, String> {
+    serde_json::from_str::<serde_json::Value>(&input.references_json).map_err(|_| "参考资料必须是合法 JSON".to_string())?;
+    serde_json::from_str::<serde_json::Value>(&input.parameters_json).map_err(|_| "参数必须是合法 JSON".to_string())?;
+    if input.markdown.trim().is_empty() { return Err("Skill 指令不能为空".into()); }
+    let id = input.version_id.unwrap_or_else(|| new_id("skillver"));
+    let existing_source: Option<String> = connection.query_row("SELECT source FROM skill_versions WHERE id=?", [id.as_str()], |row| row.get(0)).optional().map_err(|error| error.to_string())?;
+    if existing_source.as_deref() == Some("builtin") { return Err("内置版本只读，请创建草稿后编辑".into()); }
+    let parent = connection.query_row("SELECT active_version_id FROM skills WHERE id=?", [input.skill_id.as_str()], |row| row.get::<_,String>(0)).optional().map_err(|error| error.to_string())?.ok_or_else(|| "Skill 不存在".to_string())?;
+    let checksum = content_checksum(&input.markdown,&input.references_json,&input.parameters_json);
+    connection.execute(
+        "INSERT INTO skill_versions(id,skill_id,version,status,source,markdown,references_json,parameters_json,model_profile_id,parent_version_id,changelog,checksum,created_at,published_at) VALUES(?,?,'draft','draft','user',?,?,?,?,?,?,?, ?,NULL) ON CONFLICT(id) DO UPDATE SET markdown=excluded.markdown,references_json=excluded.references_json,parameters_json=excluded.parameters_json,model_profile_id=excluded.model_profile_id,changelog=excluded.changelog,checksum=excluded.checksum",
+        params![id,input.skill_id,input.markdown,input.references_json,input.parameters_json,input.model_profile_id,parent,input.changelog,checksum,now()]
+    ).map_err(|error| error.to_string())?;
+    connection.query_row("SELECT id,skill_id,version,status,source,markdown,references_json,parameters_json,model_profile_id,parent_version_id,changelog,checksum,created_at,published_at FROM skill_versions WHERE id=?", [id.as_str()], version_from_row).map_err(|error| error.to_string())
+}
+
+pub fn publish_skill_version(connection: &mut Connection, version_id: &str, new_version: &str) -> Result<SkillVersion, String> {
+    if new_version.split('.').count() != 3 || !new_version.chars().all(|c| c.is_ascii_digit() || c=='.') { return Err("版本号必须使用 x.y.z 格式".into()); }
+    let transaction = connection.transaction().map_err(|error| error.to_string())?;
+    let skill_id: String = transaction.query_row("SELECT skill_id FROM skill_versions WHERE id=? AND status='draft'", [version_id], |row| row.get(0)).optional().map_err(|error| error.to_string())?.ok_or_else(|| "只能发布草稿版本".to_string())?;
+    transaction.execute("UPDATE skill_versions SET version=?,status='published',published_at=? WHERE id=?", params![new_version,now(),version_id]).map_err(|error| error.to_string())?;
+    transaction.execute("UPDATE skills SET active_version_id=? WHERE id=?", params![version_id,skill_id]).map_err(|error| error.to_string())?;
+    transaction.commit().map_err(|error| error.to_string())?;
+    connection.query_row("SELECT id,skill_id,version,status,source,markdown,references_json,parameters_json,model_profile_id,parent_version_id,changelog,checksum,created_at,published_at FROM skill_versions WHERE id=?", [version_id], version_from_row).map_err(|error| error.to_string())
+}
+
+pub fn activate_skill_version(connection: &Connection, skill_id: &str, version_id: &str) -> Result<(), String> {
+    let valid: i64 = connection.query_row("SELECT COUNT(*) FROM skill_versions v WHERE id=? AND skill_id=? AND status='published' AND NOT EXISTS(SELECT 1 FROM trash_items t WHERE t.entity_type='skill_version' AND t.entity_id=v.id)",params![version_id,skill_id],|row|row.get(0)).map_err(|error|error.to_string())?;
+    if valid == 0 { return Err("只能激活该 Skill 的已发布版本".into()); }
+    connection.execute("UPDATE skills SET active_version_id=? WHERE id=?",params![version_id,skill_id]).map_err(|error|error.to_string())?;
+    Ok(())
+}
+
+pub fn set_skill_enabled(connection: &Connection, skill_id: &str, enabled: bool) -> Result<(), String> {
+    connection.execute("UPDATE skills SET enabled=? WHERE id=?",params![if enabled{1}else{0},skill_id]).map_err(|error|error.to_string())?;
+    Ok(())
+}
+
+pub fn import_upstream_skill_version(connection: &Connection, skill_id: &str, markdown: &str, upstream_version: &str, upstream_commit: &str) -> Result<bool, String> {
+    let active: (String, String) = connection.query_row(
+        "SELECT v.markdown,s.active_version_id FROM skills s JOIN skill_versions v ON v.id=s.active_version_id WHERE s.id=?",
+        [skill_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(|error| error.to_string())?;
+    if active.0.trim() == markdown.trim() { return Ok(false); }
+    let exists: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM skill_versions WHERE skill_id=? AND source='upstream' AND checksum=?",
+        params![skill_id, content_checksum(markdown, "{}", "{}")],
+        |row| row.get(0),
+    ).map_err(|error| error.to_string())?;
+    if exists > 0 { return Ok(false); }
+    let id = new_id("skillver");
+    let checksum = content_checksum(markdown, "{}", "{}");
+    connection.execute(
+        "INSERT INTO skill_versions(id,skill_id,version,status,source,markdown,references_json,parameters_json,model_profile_id,parent_version_id,changelog,checksum,created_at,published_at) VALUES(?,?,?,'draft','upstream',?,'{}','{}',NULL,?,'检测到上游更新',?,?,NULL)",
+        params![id, skill_id, upstream_version, markdown, active.1, checksum, now()],
+    ).map_err(|error| error.to_string())?;
+    connection.execute("UPDATE skills SET upstream_version=?,upstream_commit=? WHERE id=?", params![upstream_version, upstream_commit, skill_id]).map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
+fn scan_job_from_row(row: &Row<'_>) -> rusqlite::Result<ScanJob> {
+    Ok(ScanJob { id: row.get(0)?, platform: row.get(1)?, rank_type: row.get(2)?, channel: row.get(3)?, sample_limit: row.get(4)?, detail_depth: row.get(5)?, status: row.get(6)?, progress: row.get(7)?, message: row.get(8)?, error: row.get(9)?, created_at: row.get(11)?, started_at: row.get(12)?, finished_at: row.get(13)? })
+}
+
+pub fn create_scan_job(connection: &Connection, input: CreateScanJobInput) -> Result<ScanJob, String> {
+    if !["qidian","fanqie","qimao","jjwxc","ciweimao"].contains(&input.platform.as_str()) { return Err("不支持的扫榜平台".into()); }
+    let id = new_id("scan");
+    connection.execute("INSERT INTO scan_jobs(id,platform,rank_type,channel,sample_limit,detail_depth,status,progress,message,error,cursor_json,created_at,started_at,finished_at) VALUES(?,?,?,?,?,?,'queued',0,'等待启动','','{}',?,NULL,NULL)",params![id,input.platform,input.rank_type,input.channel,input.sample_limit.clamp(10,100),input.detail_depth,now()]).map_err(|error|error.to_string())?;
+    get_scan_job(connection,&id)
+}
+
+pub fn get_scan_job(connection: &Connection, job_id: &str) -> Result<ScanJob, String> {
+    connection.query_row("SELECT id,platform,rank_type,channel,sample_limit,detail_depth,status,progress,message,error,cursor_json,created_at,started_at,finished_at FROM scan_jobs WHERE id=? AND NOT EXISTS(SELECT 1 FROM trash_items t WHERE t.entity_type='scan_job' AND t.entity_id=scan_jobs.id)",[job_id],scan_job_from_row).optional().map_err(|error|error.to_string())?.ok_or_else(||"扫榜任务不存在".to_string())
+}
+
+pub fn list_scan_jobs(connection: &Connection) -> Result<Vec<ScanJob>, String> {
+    let mut statement=connection.prepare("SELECT id,platform,rank_type,channel,sample_limit,detail_depth,status,progress,message,error,cursor_json,created_at,started_at,finished_at FROM scan_jobs j WHERE NOT EXISTS(SELECT 1 FROM trash_items t WHERE t.entity_type='scan_job' AND t.entity_id=j.id) ORDER BY created_at DESC").map_err(|error|error.to_string())?;
+    let mapped=statement.query_map([],scan_job_from_row).map_err(|error|error.to_string())?;
+    mapped.collect::<Result<Vec<_>,_>>().map_err(|error|error.to_string())
+}
+
+pub fn update_scan_job(connection:&Connection,job_id:&str,status:&str,progress:i64,message:&str,error:&str)->Result<(),String>{
+    connection.execute("UPDATE scan_jobs SET status=?,progress=?,message=?,error=?,started_at=CASE WHEN started_at IS NULL AND ?='running' THEN ? ELSE started_at END,finished_at=CASE WHEN ? IN ('complete','failed','cancelled','interrupted') THEN ? ELSE finished_at END WHERE id=?",params![status,progress.clamp(0,100),message,error,status,now(),status,now(),job_id]).map_err(|error|error.to_string())?;
+    Ok(())
+}
+
+pub fn replace_scan_entries(connection:&mut Connection,job_id:&str,entries:&[ScanEntry])->Result<(),String>{
+    let transaction=connection.transaction().map_err(|error|error.to_string())?;
+    transaction.execute("DELETE FROM scan_entries WHERE job_id=?",[job_id]).map_err(|error|error.to_string())?;
+    for entry in entries {
+        transaction.execute("INSERT INTO scan_entries(id,job_id,rank,book_id,title,author,genre,status,word_count,metric_name,metric_value,tags_json,intro,url,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?, '{}')",params![entry.id,job_id,entry.rank,entry.book_id,entry.title,entry.author,entry.genre,entry.status,entry.word_count,entry.metric_name,entry.metric_value,serde_json::to_string(&entry.tags).unwrap_or_else(|_|"[]".into()),entry.intro,entry.url]).map_err(|error|error.to_string())?;
+    }
+    transaction.commit().map_err(|error|error.to_string())
+}
+
+pub fn save_scan_report(connection:&Connection,job_id:&str,title:&str,content:&str,quality_status:&str,valid_count:i64,skill_version_id:Option<&str>,model_profile_id:Option<&str>)->Result<ScanReport,String>{
+    let id=connection.query_row("SELECT id FROM scan_reports WHERE job_id=?",[job_id],|row|row.get::<_,String>(0)).optional().map_err(|error|error.to_string())?.unwrap_or_else(||new_id("report"));
+    connection.execute("INSERT INTO scan_reports(id,job_id,title,content,quality_status,valid_count,skill_version_id,model_profile_id,created_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET title=excluded.title,content=excluded.content,quality_status=excluded.quality_status,valid_count=excluded.valid_count,skill_version_id=excluded.skill_version_id,model_profile_id=excluded.model_profile_id,created_at=excluded.created_at",params![id,job_id,title,content,quality_status,valid_count,skill_version_id,model_profile_id,now()]).map_err(|error|error.to_string())?;
+    get_scan_report(connection,job_id)?.ok_or_else(||"扫榜报告保存失败".to_string())
+}
+
+fn get_scan_report(connection:&Connection,job_id:&str)->Result<Option<ScanReport>,String>{
+    connection.query_row("SELECT id,job_id,title,content,quality_status,valid_count,created_at FROM scan_reports r WHERE job_id=? AND NOT EXISTS(SELECT 1 FROM trash_items t WHERE t.entity_type='scan_report' AND t.entity_id=r.id)",[job_id],|row|Ok(ScanReport{id:row.get(0)?,job_id:row.get(1)?,title:row.get(2)?,content:row.get(3)?,quality_status:row.get(4)?,valid_count:row.get(5)?,created_at:row.get(6)?})).optional().map_err(|error|error.to_string())
+}
+
+pub fn get_scan_bundle(connection:&Connection,job_id:&str)->Result<ScanBundle,String>{
+    let job=get_scan_job(connection,job_id)?;
+    let mut statement=connection.prepare("SELECT id,job_id,rank,book_id,title,author,genre,status,word_count,metric_name,metric_value,tags_json,intro,url FROM scan_entries WHERE job_id=? ORDER BY rank").map_err(|error|error.to_string())?;
+    let mapped=statement.query_map([job_id],|row|{let raw:String=row.get(11)?;Ok(ScanEntry{id:row.get(0)?,job_id:row.get(1)?,rank:row.get(2)?,book_id:row.get(3)?,title:row.get(4)?,author:row.get(5)?,genre:row.get(6)?,status:row.get(7)?,word_count:row.get(8)?,metric_name:row.get(9)?,metric_value:row.get(10)?,tags:serde_json::from_str(&raw).unwrap_or_default(),intro:row.get(12)?,url:row.get(13)?})}).map_err(|error|error.to_string())?;
+    let entries=mapped.collect::<Result<Vec<_>,_>>().map_err(|error|error.to_string())?;
+    Ok(ScanBundle{job,entries,report:get_scan_report(connection,job_id)?})
+}
+
+pub fn attach_scan_report(connection:&Connection,project_id:&str,report_id:&str)->Result<(),String>{
+    get_project(connection,project_id)?;
+    let exists:i64=connection.query_row("SELECT COUNT(*) FROM scan_reports WHERE id=?",[report_id],|row|row.get(0)).map_err(|error|error.to_string())?;
+    if exists==0{return Err("扫榜报告不存在".into());}
+    connection.execute("INSERT OR IGNORE INTO project_research_links(project_id,report_id,created_at) VALUES(?,?,?)",params![project_id,report_id,now()]).map_err(|error|error.to_string())?;
+    Ok(())
 }

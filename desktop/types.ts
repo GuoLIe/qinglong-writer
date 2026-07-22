@@ -1,125 +1,42 @@
-/** 桌面界面与 Tauri 命令共享的数据契约。 */
-export type StoryStage = "setup" | "outline" | "drafting" | "review" | "finished";
+export type StoryStage = "setup" | "outline" | "drafting" | "review" | "short_concept" | "short_outline" | "short_drafting" | "short_review" | "finished";
 export type ProjectStatus = "ready" | "running" | "paused" | "failed" | "finished";
+export type ProjectKind = "long" | "short";
 
 export interface StoryProject {
-  id: string;
-  title: string;
-  genre: string;
-  platform: string;
-  premise: string;
-  tone: string;
-  targetWords: number;
-  totalChapters: number;
-  currentChapter: number;
-  stage: StoryStage;
-  status: ProjectStatus;
-  progress: number;
-  createdAt: string;
-  updatedAt: string;
+  id: string; title: string; genre: string; platform: string; premise: string; tone: string;
+  targetWords: number; totalChapters: number; currentChapter: number; stage: StoryStage;
+  status: ProjectStatus; progress: number; createdAt: string; updatedAt: string; kind: ProjectKind;
 }
 
-export interface StoryArtifact {
-  id: string;
-  projectId: string;
-  kind: string;
-  title: string;
-  content: string;
-  version: number;
-  locked: boolean;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface Chapter {
-  id: string;
-  projectId: string;
-  chapterNo: number;
-  title: string;
-  outline: string;
-  content: string;
-  summary: string;
-  status: "planned" | "writing" | "reviewing" | "complete";
-  wordCount: number;
-  reviewScore: number;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface MemoryItem {
-  id: string;
-  projectId: string;
-  chapterNo: number;
-  type: "character" | "foreshadow" | "timeline" | "world" | "relationship";
-  title: string;
-  content: string;
-  state: string;
-  importance: number;
-  createdAt: string;
-}
-
-export interface GenerationRun {
-  id: string;
-  projectId: string;
-  stage: string;
-  status: string;
-  provider: string;
-  message: string;
-  tokens: number;
-  createdAt: string;
-  finishedAt: string | null;
-}
-
-export interface ReviewIssue {
-  id: string;
-  projectId: string;
-  chapterNo: number;
-  severity: string;
-  category: string;
-  message: string;
-  status: string;
-  createdAt: string;
-}
-
-export interface ProjectBundle {
-  project: StoryProject;
-  artifacts: StoryArtifact[];
-  chapters: Chapter[];
-  memory: MemoryItem[];
-  runs: GenerationRun[];
-  issues: ReviewIssue[];
-  engine: {
-    mode: "connected" | "demo";
-    provider: string;
-  };
-}
+export interface StoryArtifact { id: string; projectId: string; kind: string; title: string; content: string; version: number; locked: boolean; createdAt: string; updatedAt: string; }
+export interface Chapter { id: string; projectId: string; chapterNo: number; title: string; outline: string; content: string; summary: string; status: "planned" | "writing" | "reviewing" | "complete"; wordCount: number; reviewScore: number; createdAt: string; updatedAt: string; analysisStatus: "current" | "stale"; }
+export interface MemoryItem { id: string; projectId: string; chapterNo: number; type: "character" | "foreshadow" | "timeline" | "world" | "relationship"; title: string; content: string; state: string; importance: number; createdAt: string; }
+export interface GenerationRun { id: string; projectId: string; stage: string; status: string; provider: string; message: string; tokens: number; createdAt: string; finishedAt: string | null; }
+export interface ReviewIssue { id: string; projectId: string; chapterNo: number; severity: string; category: string; message: string; status: string; createdAt: string; }
+export interface ShortStorySpec { projectId: string; targetEmotion: string; pointOfView: string; platformTemplate: string; workflowMode: string; sectionCount: number; coreReversal: string; currentSection: number; }
+export interface ProjectBundle { project: StoryProject; artifacts: StoryArtifact[]; chapters: Chapter[]; memory: MemoryItem[]; runs: GenerationRun[]; issues: ReviewIssue[]; engine: EngineInfo; shortSpec: ShortStorySpec | null; }
+export interface EngineInfo { mode: "connected" | "demo"; provider: string; }
 
 export interface CreateProjectInput {
-  title: string;
-  genre: string;
-  platform: string;
-  premise: string;
-  tone: string;
-  targetWords: number;
+  title: string; genre: string; platform: string; premise: string; tone: string; targetWords: number; kind: ProjectKind;
+  shortSpec?: { targetEmotion: string; pointOfView: string; platformTemplate: string; workflowMode: string; sectionCount: number };
 }
+export interface UpdateChapterInput { title: string; outline: string; content: string; summary: string; }
+export interface ChapterRevision { id: string; chapterId: string; version: number; title: string; outline: string; content: string; summary: string; wordCount: number; reviewScore: number; source: string; createdAt: string; }
 
-export interface GeneratedBible {
-  title: string;
-  logline: string;
-  readerPromise: string;
-  protagonist: string;
-  world: string;
-  coreConflict: string;
-  endingReserve: string;
-  markdown: string;
-}
+export interface TrashItem { id: string; entityType: string; entityId: string; parentId: string | null; displayName: string; deletedAt: string; }
+export interface ModelProfile { id: string; name: string; baseUrl: string; model: string; providerName: string; hasApiKey: boolean; isDefault: boolean; createdAt: string; updatedAt: string; }
+export interface SaveModelProfileInput { id?: string; name: string; baseUrl: string; model: string; providerName: string; apiKey?: string; isDefault: boolean; }
 
-export interface GeneratedChapter {
-  title: string;
-  content: string;
-  summary: string;
-  facts: Array<{ type: MemoryItem["type"]; title: string; content: string; importance: number }>;
-  review: { score: number; note: string; category: string };
-  provider: string;
-  tokens: number;
-}
+export interface SkillDefinition { id: string; slug: string; name: string; description: string; category: string; enabled: boolean; executable: boolean; activeVersionId: string; upstreamVersion: string; upstreamCommit: string; }
+export interface SkillVersion { id: string; skillId: string; version: string; status: "draft" | "published"; source: "builtin" | "user" | "upstream"; markdown: string; referencesJson: string; parametersJson: string; modelProfileId: string | null; parentVersionId: string | null; changelog: string; checksum: string; createdAt: string; publishedAt: string | null; }
+export interface SaveSkillDraftInput { skillId: string; versionId?: string; markdown: string; referencesJson: string; parametersJson: string; modelProfileId?: string | null; changelog: string; }
+export interface SkillUpdateResult { checked: number; created: number; message: string; }
+
+export type ScanPlatform = "qidian" | "fanqie" | "qimao" | "jjwxc" | "ciweimao";
+export interface CreateScanJobInput { platform: ScanPlatform; rankType: string; channel: string; sampleLimit: number; detailDepth: string; }
+export interface ScanJob { id: string; platform: ScanPlatform; rankType: string; channel: string; sampleLimit: number; detailDepth: string; status: "queued" | "running" | "needs_user" | "complete" | "failed" | "cancelled"; progress: number; message: string; error: string; createdAt: string; startedAt: string | null; finishedAt: string | null; }
+export interface ScanEntry { id: string; jobId: string; rank: number; bookId: string; title: string; author: string; genre: string; status: string; wordCount: number; metricName: string; metricValue: string; tags: string[]; intro: string; url: string; }
+export interface ScanReport { id: string; jobId: string; title: string; content: string; qualityStatus: string; validCount: number; createdAt: string; }
+export interface ScanBundle { job: ScanJob; entries: ScanEntry[]; report: ScanReport | null; }
+export interface BrowserSessionStatus { status: "running" | "stopped" | "unavailable"; chromePath: string; profilePath: string; port: number; message: string; }

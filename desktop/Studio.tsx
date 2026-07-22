@@ -1,567 +1,271 @@
-"use client";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { api } from "./bridge";
+import type {
+  BrowserSessionStatus, Chapter, ChapterRevision, CreateProjectInput, CreateScanJobInput, ModelProfile,
+  ProjectBundle, ProjectKind, SaveModelProfileInput, ScanBundle, ScanJob, SkillDefinition, SkillVersion,
+  StoryProject, TrashItem, UpdateChapterInput,
+} from "./types";
 
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react";
-import type { Chapter, CreateProjectInput, ProjectBundle, StoryArtifact, StoryProject } from "./types";
-import {
-  desktopApi,
-  desktopExport,
-  getDesktopModelSettings,
-  saveDesktopModelSettings,
-  type DesktopModelSettings,
-} from "./bridge";
-
-type View = "overview" | "chapters" | "memory" | "review";
+type Workspace = "project" | "scan" | "skills" | "trash" | "models";
+type ProjectView = "overview" | "chapters" | "memory" | "review";
 
 const stageNames: Record<string, string> = {
-  setup: "故事设定",
-  outline: "全书架构",
-  drafting: "章节写作",
-  review: "全书终审",
-  finished: "创作完成",
+  setup: "故事圣经", outline: "全书架构", drafting: "逐章写作", review: "全书终审",
+  short_concept: "短篇创作卡", short_outline: "分节大纲", short_drafting: "分节写作", short_review: "短篇终审", finished: "创作完成",
 };
+const platformNames: Record<string, string> = { qidian: "起点", fanqie: "番茄", qimao: "七猫", jjwxc: "晋江", ciweimao: "刺猬猫" };
+const entityNames: Record<string, string> = { project: "项目", chapter: "章节", artifact: "文档", memory: "记忆", issue: "审稿记录", run: "运行记录", scan_job: "扫榜任务", scan_report: "扫榜报告", skill_version: "Skill 版本", model_profile: "模型档案" };
 
-const pipeline = [
-  { id: "setup", short: "01", title: "故事圣经", detail: "题材 · 读者契约 · 世界规则" },
-  { id: "outline", short: "02", title: "全书架构", detail: "四阶段 · 卷纲 · 章节细纲" },
-  { id: "drafting", short: "03", title: "逐章写作", detail: "正文 · 记忆提取 · 局部重写" },
-  { id: "review", short: "04", title: "全书终审", detail: "伏笔 · 时间线 · 文风校准" },
-];
+const longForm: CreateProjectInput = { title: "", genre: "都市异能", platform: "番茄小说", premise: "", tone: "强情节、快节奏、悬念递进", targetWords: 300000, kind: "long" };
+const shortForm: CreateProjectInput = { title: "", genre: "情感反转", platform: "知乎盐选", premise: "", tone: "高情绪密度、单线推进、反转克制", targetWords: 12000, kind: "short", shortSpec: { targetEmotion: "压抑后的释然", pointOfView: "第一人称", platformTemplate: "知乎盐选", workflowMode: "guided", sectionCount: 10 } };
+const initialScan: CreateScanJobInput = { platform: "qidian", rankType: "yuepiao", channel: "male", sampleLimit: 20, detailDepth: "list" };
+const initialProfile: SaveModelProfileInput = { name: "新模型档案", baseUrl: "https://api.openai.com/v1", model: "", providerName: "OpenAI 兼容服务", apiKey: "", isDefault: false };
 
-const navItems: Array<{ id: View; icon: string; label: string }> = [
-  { id: "overview", icon: "⌂", label: "创作总览" },
-  { id: "chapters", icon: "章", label: "章节工坊" },
-  { id: "memory", icon: "忆", label: "长篇记忆" },
-  { id: "review", icon: "审", label: "质量审稿" },
-];
-
-const initialForm: CreateProjectInput = {
-  title: "",
-  genre: "都市异能",
-  platform: "番茄小说",
-  premise: "",
-  tone: "强情节、快节奏、悬念递进",
-  targetWords: 300000,
-};
-
-function formatWords(value: number) {
-  return value >= 10000 ? `${(value / 10000).toFixed(value % 10000 ? 1 : 0)} 万` : String(value);
-}
-
-function stageIndex(stage: string) {
-  if (stage === "finished") return pipeline.length;
-  return pipeline.findIndex((item) => item.id === stage);
-}
-
-async function api<T>(url: string, options?: RequestInit): Promise<T> {
-  return desktopApi<T>(url, options);
-}
+function wordLabel(value: number) { return value >= 10000 ? `${(value / 10000).toFixed(value % 10000 ? 1 : 0)} 万` : String(value); }
+function dateLabel(value: string | null) { return value ? new Date(value).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—"; }
+function errorText(error: unknown) { return error instanceof Error ? error.message : String(error || "操作失败"); }
 
 export function Studio() {
+  const [workspace, setWorkspace] = useState<Workspace>("project");
+  const [projectView, setProjectView] = useState<ProjectView>("overview");
   const [projects, setProjects] = useState<StoryProject[]>([]);
   const [bundle, setBundle] = useState<ProjectBundle | null>(null);
-  const [view, setView] = useState<View>("overview");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [autoRun, setAutoRun] = useState(false);
-  const [toast, setToast] = useState("");
+  const [message, setMessage] = useState("");
   const [error, setError] = useState("");
-  const [createOpen, setCreateOpen] = useState(false);
-  const [form, setForm] = useState<CreateProjectInput>(initialForm);
-  const [activeArtifact, setActiveArtifact] = useState<StoryArtifact | null>(null);
-  const [activeChapter, setActiveChapter] = useState<Chapter | null>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [modelSettings, setModelSettings] = useState<DesktopModelSettings>({
-    baseUrl: "https://api.openai.com/v1",
-    model: "",
-    providerName: "",
-    hasApiKey: false,
-    apiKey: "",
-  });
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [createKind, setCreateKind] = useState<ProjectKind | null>(null);
+  const [projectForm, setProjectForm] = useState<CreateProjectInput>(longForm);
+  const [activeArtifact, setActiveArtifact] = useState<ProjectBundle["artifacts"][number] | null>(null);
+  const [editingChapter, setEditingChapter] = useState<Chapter | null>(null);
+  const [chapterForm, setChapterForm] = useState<UpdateChapterInput>({ title: "", outline: "", content: "", summary: "" });
+  const [revisions, setRevisions] = useState<ChapterRevision[]>([]);
+  const autoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const refreshProjects = useCallback(async (selectId?: string) => {
-    const list = await api<{ projects: StoryProject[] }>("/api/projects");
-    setProjects(list.projects);
-    const id = selectId || bundle?.project.id || list.projects[0]?.id;
-    if (id) {
-      const data = await api<ProjectBundle>(`/api/projects/${id}`);
-      setBundle(data);
-    }
+  const [scanJobs, setScanJobs] = useState<ScanJob[]>([]);
+  const [scanForm, setScanForm] = useState<CreateScanJobInput>(initialScan);
+  const [scanBundle, setScanBundle] = useState<ScanBundle | null>(null);
+  const [browserStatus, setBrowserStatus] = useState<BrowserSessionStatus | null>(null);
+
+  const [skills, setSkills] = useState<SkillDefinition[]>([]);
+  const [selectedSkill, setSelectedSkill] = useState<SkillDefinition | null>(null);
+  const [skillVersions, setSkillVersions] = useState<SkillVersion[]>([]);
+  const [editingVersion, setEditingVersion] = useState<SkillVersion | null>(null);
+  const [profiles, setProfiles] = useState<ModelProfile[]>([]);
+  const [profileForm, setProfileForm] = useState<SaveModelProfileInput>(initialProfile);
+  const [trash, setTrash] = useState<TrashItem[]>([]);
+
+  const notify = (value: string) => { setMessage(value); window.setTimeout(() => setMessage(""), 4000); };
+  const fail = (reason: unknown) => setError(errorText(reason));
+
+  const loadProjects = useCallback(async (selectId?: string) => {
+    const result = await api.listProjects();
+    setProjects(result.projects);
+    const target = selectId || bundle?.project.id || result.projects[0]?.id;
+    if (target && result.projects.some((project) => project.id === target)) setBundle(await api.getProject(target));
+    else setBundle(null);
   }, [bundle?.project.id]);
 
   useEffect(() => {
-    let mounted = true;
-    (async () => {
-      try {
-        const list = await api<{ projects: StoryProject[] }>("/api/projects");
-        if (!mounted) return;
-        setProjects(list.projects);
-        if (list.projects[0]) {
-          const data = await api<ProjectBundle>(`/api/projects/${list.projects[0].id}`);
-          if (mounted) setBundle(data);
-        }
-      } catch (requestError) {
-        if (mounted) setError(requestError instanceof Error ? requestError.message : "加载失败");
-      } finally {
-        if (mounted) setLoading(false);
-      }
-    })();
-    return () => {
-      mounted = false;
-      if (timerRef.current) clearTimeout(timerRef.current);
-    };
+    void loadProjects().catch(fail).finally(() => setLoading(false));
+    return () => { if (autoTimer.current) clearTimeout(autoTimer.current); };
   }, []);
 
   const selectProject = async (projectId: string) => {
-    setLoading(true);
-    setError("");
-    try {
-      setBundle(await api<ProjectBundle>(`/api/projects/${projectId}`));
-      setView("overview");
-    } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "加载失败");
-    } finally {
-      setLoading(false);
-    }
+    setLoading(true); setError(""); setWorkspace("project"); setProjectView("overview");
+    try { setBundle(await api.getProject(projectId)); } catch (reason) { fail(reason); } finally { setLoading(false); }
   };
 
-  const stopAuto = useCallback(() => {
-    setAutoRun(false);
-    if (timerRef.current) clearTimeout(timerRef.current);
-    timerRef.current = null;
-  }, []);
-
-  const generateStep = useCallback(async () => {
-    if (!bundle || busy) return;
-    setBusy(true);
-    setError("");
+  const generate = useCallback(async () => {
+    if (!bundle || busy || bundle.project.stage === "finished") return;
+    setBusy(true); setError("");
     try {
-      const data = await api<ProjectBundle>(`/api/projects/${bundle.project.id}/generate`, { method: "POST" });
-      setBundle(data);
-      setProjects((items) => items.map((item) => item.id === data.project.id ? data.project : item));
-      const latest = data.runs[0];
-      setToast(latest?.message || "本阶段已完成");
-      setTimeout(() => setToast(""), 3600);
-      if (data.project.stage === "finished" || data.project.status === "finished") {
-        stopAuto();
-      }
-    } catch (requestError) {
-      stopAuto();
-      setError(requestError instanceof Error ? requestError.message : "生成失败");
-      await refreshProjects(bundle.project.id).catch(() => undefined);
-    } finally {
-      setBusy(false);
-    }
-  }, [bundle, busy, refreshProjects, stopAuto]);
+      const result = await api.generate(bundle.project.id); setBundle(result);
+      setProjects((items) => items.map((item) => item.id === result.project.id ? result.project : item));
+      notify(result.runs[0]?.message || "本阶段已完成");
+      if (result.project.stage === "finished" || result.project.status === "finished") setAutoRun(false);
+    } catch (reason) { setAutoRun(false); fail(reason); await loadProjects(bundle.project.id).catch(() => undefined); }
+    finally { setBusy(false); }
+  }, [bundle, busy, loadProjects]);
 
   useEffect(() => {
     if (!autoRun || busy || !bundle || bundle.project.stage === "finished") return;
-    timerRef.current = setTimeout(() => void generateStep(), 700);
-    return () => {
-      if (timerRef.current) clearTimeout(timerRef.current);
-    };
-  }, [autoRun, busy, bundle, generateStep]);
+    autoTimer.current = setTimeout(() => void generate(), 600);
+    return () => { if (autoTimer.current) clearTimeout(autoTimer.current); };
+  }, [autoRun, busy, bundle, generate]);
 
-  const startAuto = () => {
-    if (!bundle || bundle.project.stage === "finished") return;
-    setAutoRun(true);
-  };
-
+  const openCreate = (kind: ProjectKind) => { setCreateKind(kind); setProjectForm(kind === "short" ? structuredClone(shortForm) : { ...longForm }); };
   const submitProject = async (event: FormEvent) => {
-    event.preventDefault();
-    setBusy(true);
-    setError("");
+    event.preventDefault(); setBusy(true); setError("");
     try {
-      const data = await api<ProjectBundle>("/api/projects", {
-        method: "POST",
-        body: JSON.stringify(form),
-      });
-      setBundle(data);
-      setProjects((items) => [data.project, ...items]);
-      setForm(initialForm);
-      setCreateOpen(false);
-      setView("overview");
-      setToast("新小说已建立，下一步将生成故事圣经");
-    } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "创建失败");
-    } finally {
-      setBusy(false);
-    }
+      const result = await api.createProject(projectForm); setBundle(result); setProjects((items) => [result.project, ...items]);
+      setCreateKind(null); setWorkspace("project"); setProjectView("overview"); notify(`${result.project.kind === "short" ? "短篇" : "长篇"}项目已建立`);
+      if (result.project.kind === "short" && result.shortSpec?.workflowMode === "one_click") setAutoRun(true);
+    } catch (reason) { fail(reason); } finally { setBusy(false); }
   };
 
-  const handleExport = async () => {
-    if (!bundle) return;
+  const removeEntity = async (entityType: string, entityId: string, name: string) => {
+    if (!confirm(`将“${name}”移入回收站？可以随时恢复。`)) return;
     try {
-      const path = await desktopExport(bundle.project);
-      if (path) {
-        setToast(`正文已导出到 ${path}`);
-        setTimeout(() => setToast(""), 5000);
-      }
-    } catch (exportError) {
-      setError(exportError instanceof Error ? exportError.message : "导出失败");
-    }
+      await api.remove(entityType, entityId); notify("已移入回收站");
+      if (entityType === "project") await loadProjects(projects.find((project) => project.id !== entityId)?.id);
+      else if (bundle && ["chapter", "artifact", "memory", "issue", "run"].includes(entityType)) setBundle(await api.getProject(bundle.project.id));
+      if (workspace === "scan") await loadScans();
+      if (workspace === "skills" && selectedSkill) await selectSkill(selectedSkill);
+      if (workspace === "models") setProfiles(await api.modelProfiles());
+    } catch (reason) { fail(reason); }
   };
 
-  const openSettings = async () => {
+  const openChapter = async (chapter: Chapter) => {
+    setEditingChapter(chapter); setChapterForm({ title: chapter.title, outline: chapter.outline, content: chapter.content, summary: chapter.summary });
+    try { setRevisions(await api.chapterRevisions(chapter.id)); } catch (reason) { fail(reason); }
+  };
+  const saveChapter = async (event: FormEvent) => {
+    event.preventDefault(); if (!editingChapter) return; setBusy(true);
     try {
-      const settings = await getDesktopModelSettings();
-      setModelSettings({ ...settings, apiKey: "" });
-      setSettingsOpen(true);
-    } catch (settingsError) {
-      setError(settingsError instanceof Error ? settingsError.message : "无法读取模型设置");
-    }
+      const result = await api.updateChapter(editingChapter.id, chapterForm); setBundle(result);
+      const current = result.chapters.find((item) => item.id === editingChapter.id) || null; setEditingChapter(current);
+      setRevisions(await api.chapterRevisions(editingChapter.id)); notify("章节已保存，新版本已记录；摘要和记忆已标记为待重分析");
+    } catch (reason) { fail(reason); } finally { setBusy(false); }
+  };
+  const restoreRevision = async (revisionId: string) => {
+    if (!editingChapter || !confirm("恢复此版本？当前内容也会保留为一个历史版本。")) return;
+    try {
+      const result = await api.restoreChapterRevision(editingChapter.id, revisionId); setBundle(result);
+      const current = result.chapters.find((item) => item.id === editingChapter.id)!; setEditingChapter(current);
+      setChapterForm({ title: current.title, outline: current.outline, content: current.content, summary: current.summary }); setRevisions(await api.chapterRevisions(current.id)); notify("历史版本已恢复");
+    } catch (reason) { fail(reason); }
+  };
+  const reanalyze = async (chapterId: string) => {
+    setBusy(true); try { const result = await api.reanalyzeChapter(chapterId); setBundle(result); const current = result.chapters.find((item) => item.id === chapterId) || null; setEditingChapter(current); if (current) setChapterForm({ title: current.title, outline: current.outline, content: current.content, summary: current.summary }); notify("摘要、记忆与审稿结果已重建"); } catch (reason) { fail(reason); } finally { setBusy(false); }
   };
 
-  const submitSettings = async (event: FormEvent) => {
-    event.preventDefault();
-    setBusy(true);
+  const loadScans = async (selectedId?: string) => {
+    const jobs = await api.scans(); setScanJobs(jobs); const id = selectedId || scanBundle?.job.id || jobs[0]?.id; if (id && jobs.some((job) => job.id === id)) setScanBundle(await api.scan(id)); else setScanBundle(null);
+  };
+  const openWorkspace = async (next: Workspace) => {
+    setWorkspace(next); setError("");
     try {
-      await saveDesktopModelSettings(modelSettings);
-      setSettingsOpen(false);
-      setToast(modelSettings.model ? "模型设置已保存" : "已切换到内置演示引擎");
-      if (bundle) await refreshProjects(bundle.project.id);
-    } catch (settingsError) {
-      setError(settingsError instanceof Error ? settingsError.message : "保存模型设置失败");
-    } finally {
-      setBusy(false);
-    }
+      if (next === "scan") { await Promise.all([loadScans(), api.browserStatus().then(setBrowserStatus)]); }
+      if (next === "skills") { const [items, modelItems] = await Promise.all([api.skills(), api.modelProfiles()]); setSkills(items); setProfiles(modelItems); if (items[0] && !selectedSkill) await selectSkill(items[0], items); }
+      if (next === "trash") setTrash(await api.trash());
+      if (next === "models") setProfiles(await api.modelProfiles());
+    } catch (reason) { fail(reason); }
   };
 
-  const completedChapters = useMemo(
-    () => bundle?.chapters.filter((chapter) => chapter.status === "complete") ?? [],
-    [bundle?.chapters],
-  );
-  const totalWritten = completedChapters.reduce((sum, chapter) => sum + chapter.wordCount, 0);
-  const currentStageIndex = stageIndex(bundle?.project.stage || "setup");
+  useEffect(() => {
+    if (workspace !== "scan" || !scanJobs.some((job) => job.status === "running")) return;
+    const timer = setInterval(() => void loadScans().catch(() => undefined), 1400);
+    return () => clearInterval(timer);
+  }, [workspace, scanJobs.some((job) => job.status === "running"), scanBundle?.job.id]);
 
-  if (loading && !bundle) {
-    return (
-      <main className="product-loading" role="status">
-        <div className="loading-seal">青</div>
-        <p>正在整理故事档案</p>
-        <span>设定、章节与长篇记忆即将就绪</span>
-      </main>
-    );
+  const submitScan = async (event: FormEvent) => {
+    event.preventDefault(); setBusy(true);
+    try {
+      const job = await api.createScan(scanForm);
+      const runningJob: ScanJob = { ...job, status: "running", progress: 5, message: "正在启动独立浏览器" };
+      setScanJobs((items) => [runningJob, ...items.filter((item) => item.id !== job.id)]);
+      setScanBundle({ job: runningJob, entries: [], report: null });
+      notify("扫榜任务已创建，正在运行");
+      void api.runScan(job.id).then((result) => { setScanBundle(result); void loadScans(job.id); }).catch((reason) => { fail(reason); void loadScans(job.id); });
+    } catch (reason) { fail(reason); } finally { setBusy(false); }
+  };
+
+  const selectSkill = async (skill: SkillDefinition, available = skills) => {
+    const actual = available.find((item) => item.id === skill.id) || skill; setSelectedSkill(actual);
+    const versions = await api.skillVersions(actual.id); setSkillVersions(versions); setEditingVersion(versions.find((item) => item.id === actual.activeVersionId) || versions[0] || null);
+  };
+  const refreshSkills = async (skillId?: string) => {
+    const items = await api.skills(); setSkills(items); const target = items.find((item) => item.id === (skillId || selectedSkill?.id)) || items[0]; if (target) await selectSkill(target, items);
+  };
+  const createSkillDraft = () => {
+    if (!selectedSkill || !editingVersion) return;
+    setEditingVersion({ ...editingVersion, id: "", version: "draft", status: "draft", source: "user", parentVersionId: editingVersion.id, changelog: "基于当前活动版本创建", createdAt: new Date().toISOString(), publishedAt: null });
+  };
+  const saveSkill = async () => {
+    if (!selectedSkill || !editingVersion) return; setBusy(true);
+    try {
+      const saved = await api.saveSkillDraft({ skillId: selectedSkill.id, versionId: editingVersion.id || undefined, markdown: editingVersion.markdown, referencesJson: editingVersion.referencesJson, parametersJson: editingVersion.parametersJson, modelProfileId: editingVersion.modelProfileId, changelog: editingVersion.changelog });
+      setEditingVersion(saved); setSkillVersions(await api.skillVersions(selectedSkill.id)); notify("Skill 草稿已保存");
+    } catch (reason) { fail(reason); } finally { setBusy(false); }
+  };
+  const publishSkill = async () => {
+    if (!selectedSkill || !editingVersion?.id) return; const version = prompt("发布版本号（x.y.z）", "1.0.1"); if (!version) return;
+    try { const saved = await api.publishSkill(editingVersion.id, version); await refreshSkills(selectedSkill.id); setEditingVersion(saved); notify(`已发布并激活 ${version}`); } catch (reason) { fail(reason); }
+  };
+
+  const saveProfile = async (event: FormEvent) => {
+    event.preventDefault(); setBusy(true); try { await api.saveModelProfile(profileForm); setProfiles(await api.modelProfiles()); setProfileForm(initialProfile); notify("模型档案已保存，API Key 已写入 Windows 凭据库"); } catch (reason) { fail(reason); } finally { setBusy(false); }
+  };
+
+  const completedWords = useMemo(() => bundle?.chapters.reduce((sum, item) => sum + item.wordCount, 0) || 0, [bundle]);
+
+  return <div className="app-shell">
+    <aside className="sidebar">
+      <div className="brand"><div className="brand-mark">青</div><div><strong>青龙小说助手</strong><span>DESKTOP STUDIO</span></div></div>
+      <div className="new-buttons"><button onClick={() => openCreate("long")}>＋ 新建长篇</button><button className="secondary" onClick={() => openCreate("short")}>＋ 新建短篇</button></div>
+      <nav className="main-nav">
+        <button className={workspace === "project" ? "active" : ""} onClick={() => bundle ? setWorkspace("project") : undefined}>◫ 创作工作台</button>
+        <button className={workspace === "scan" ? "active" : ""} onClick={() => void openWorkspace("scan")}>⌕ 扫榜研究</button>
+        <button className={workspace === "skills" ? "active" : ""} onClick={() => void openWorkspace("skills")}>◇ Skill 管理</button>
+        <button className={workspace === "models" ? "active" : ""} onClick={() => void openWorkspace("models")}>◎ 模型档案</button>
+        <button className={workspace === "trash" ? "active" : ""} onClick={() => void openWorkspace("trash")}>♲ 回收站</button>
+      </nav>
+      <div className="project-list-title">小说项目 <span>{projects.length}</span></div>
+      <div className="project-list">{projects.map((project) => <button key={project.id} className={bundle?.project.id === project.id && workspace === "project" ? "selected" : ""} onClick={() => void selectProject(project.id)}><i className={project.kind}></i><span><b>{project.title}</b><small>{project.kind === "short" ? "短篇" : "长篇"} · {stageNames[project.stage]}</small></span><em>{project.progress}%</em></button>)}</div>
+      <div className="sidebar-foot">本地优先 · SQLite · 可恢复删除</div>
+    </aside>
+
+    <main className="workspace">
+      {error && <div className="alert error"><span>{error}</span><button onClick={() => setError("")}>×</button></div>}
+      {message && <div className="toast">{message}</div>}
+      {loading ? <div className="empty-state"><div className="spinner"></div><p>正在读取本地创作库…</p></div> : workspace === "project" ? renderProject() : workspace === "scan" ? renderScans() : workspace === "skills" ? renderSkills() : workspace === "models" ? renderModels() : renderTrash()}
+    </main>
+
+    {createKind && <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && setCreateKind(null)}><form className="modal create-modal" onSubmit={submitProject}><header><div><span className="eyebrow">NEW {createKind === "short" ? "SHORT" : "LONG"} STORY</span><h2>建立{createKind === "short" ? "短篇" : "长篇"}小说项目</h2></div><button type="button" className="icon-button" onClick={() => setCreateKind(null)}>×</button></header><div className="form-grid">
+      <label>书名<input required minLength={2} value={projectForm.title} onChange={(e) => setProjectForm({ ...projectForm, title: e.target.value })}/></label>
+      <label>题材<input value={projectForm.genre} onChange={(e) => setProjectForm({ ...projectForm, genre: e.target.value })}/></label>
+      <label>目标平台<select value={projectForm.platform} onChange={(e) => setProjectForm({ ...projectForm, platform: e.target.value })}>{(createKind === "short" ? ["知乎盐选", "番茄短故事", "小程序短篇", "七猫短篇", "通用短篇"] : ["番茄小说", "起点中文网", "七猫小说", "晋江文学城", "刺猬猫"]).map((item) => <option key={item}>{item}</option>)}</select></label>
+      <label>目标字数<input type="number" min={createKind === "short" ? 8000 : 60000} max={createKind === "short" ? 30000 : 2000000} step={1000} value={projectForm.targetWords} onChange={(e) => setProjectForm({ ...projectForm, targetWords: Number(e.target.value) })}/></label>
+      <label className="wide">一句话创意<textarea required minLength={12} rows={3} value={projectForm.premise} onChange={(e) => setProjectForm({ ...projectForm, premise: e.target.value })}/></label>
+      <label className="wide">创作基调<input value={projectForm.tone} onChange={(e) => setProjectForm({ ...projectForm, tone: e.target.value })}/></label>
+      {createKind === "short" && projectForm.shortSpec && <><label>目标情绪<input value={projectForm.shortSpec.targetEmotion} onChange={(e) => setProjectForm({ ...projectForm, shortSpec: { ...projectForm.shortSpec!, targetEmotion: e.target.value } })}/></label><label>叙事视角<select value={projectForm.shortSpec.pointOfView} onChange={(e) => setProjectForm({ ...projectForm, shortSpec: { ...projectForm.shortSpec!, pointOfView: e.target.value } })}><option>第一人称</option><option>第三人称限知</option></select></label><label>分节数<input type="number" min={8} max={20} value={projectForm.shortSpec.sectionCount} onChange={(e) => setProjectForm({ ...projectForm, shortSpec: { ...projectForm.shortSpec!, sectionCount: Number(e.target.value) } })}/></label><label>工作流<select value={projectForm.shortSpec.workflowMode} onChange={(e) => setProjectForm({ ...projectForm, shortSpec: { ...projectForm.shortSpec!, workflowMode: e.target.value } })}><option value="guided">分步引导</option><option value="one_click">一键生成</option></select></label></>}
+    </div><footer><button type="button" className="ghost" onClick={() => setCreateKind(null)}>取消</button><button className="primary" disabled={busy}>{busy ? "建立中…" : "建立项目"}</button></footer></form></div>}
+
+    {editingChapter && <div className="drawer-backdrop"><form className="chapter-drawer" onSubmit={saveChapter}><header><div><span className="eyebrow">VERSIONED EDITOR</span><h2>第 {editingChapter.chapterNo} {bundle?.project.kind === "short" ? "节" : "章"}</h2></div><button type="button" className="icon-button" onClick={() => setEditingChapter(null)}>×</button></header><div className="drawer-body"><section className="editor-fields"><label>标题<input value={chapterForm.title} onChange={(e) => setChapterForm({ ...chapterForm, title: e.target.value })}/></label><label>细纲<textarea rows={4} value={chapterForm.outline} onChange={(e) => setChapterForm({ ...chapterForm, outline: e.target.value })}/></label><label>正文<textarea className="manuscript-editor" rows={18} value={chapterForm.content} onChange={(e) => setChapterForm({ ...chapterForm, content: e.target.value })}/></label><label>摘要<textarea rows={3} value={chapterForm.summary} onChange={(e) => setChapterForm({ ...chapterForm, summary: e.target.value })}/></label></section><aside className="revision-panel"><h3>版本历史</h3><p>每次保存都会生成不可变版本。</p>{revisions.map((revision) => <div className="revision-item" key={revision.id}><b>v{revision.version}</b><span>{dateLabel(revision.createdAt)}</span><small>{revision.source} · {revision.wordCount} 字</small><button type="button" onClick={() => void restoreRevision(revision.id)}>恢复</button></div>)}{!revisions.length && <div className="muted-card">保存后会出现版本记录</div>}</aside></div><footer><div>{editingChapter.analysisStatus === "stale" && <button type="button" className="warning" disabled={busy} onClick={() => void reanalyze(editingChapter.id)}>重新分析摘要与记忆</button>}</div><div><button type="button" className="ghost" onClick={() => setEditingChapter(null)}>关闭</button><button className="primary" disabled={busy}>保存新版本</button></div></footer></form></div>}
+
+    {activeArtifact && <div className="drawer-backdrop" onMouseDown={(event) => event.target === event.currentTarget && setActiveArtifact(null)}><div className="document-drawer"><header><div><span className="eyebrow">DOCUMENT · V{activeArtifact.version}</span><h2>{activeArtifact.title}</h2></div><button className="icon-button" onClick={() => setActiveArtifact(null)}>×</button></header><pre>{activeArtifact.content}</pre></div></div>}
+  </div>;
+
+  function renderProject() {
+    if (!bundle) return <div className="empty-state"><h2>建立你的第一部小说</h2><p>选择左侧“新建长篇”或“新建短篇”开始。</p></div>;
+    const project = bundle.project; const unit = project.kind === "short" ? "节" : "章";
+    return <><header className="topbar"><div><span className="eyebrow">{project.kind === "short" ? "SHORT STORY" : "LONG STORY"} · {project.platform}</span><h1>{project.title}</h1><p>{project.genre} · {stageNames[project.stage]} · {bundle.engine.provider}</p></div><div className="top-actions"><button className="ghost" onClick={() => void api.exportNovel(project.id).then((path) => path && notify(`已导出到 ${path}`)).catch(fail)}>导出正文</button><button className="danger-ghost" onClick={() => void removeEntity("project", project.id, project.title)}>删除项目</button><button className="primary" disabled={busy || project.stage === "finished"} onClick={() => autoRun ? setAutoRun(false) : setAutoRun(true)}>{autoRun ? "停止连续生成" : "连续生成"}</button><button className="primary accent" disabled={busy || project.stage === "finished"} onClick={() => void generate()}>{busy ? "生成中…" : "生成下一步"}</button></div></header>
+      <div className="subnav">{(["overview", "chapters", "memory", "review"] as ProjectView[]).map((id) => <button key={id} className={projectView === id ? "active" : ""} onClick={() => setProjectView(id)}>{id === "overview" ? "创作总览" : id === "chapters" ? `${unit}工坊` : id === "memory" ? "故事记忆" : "质量审稿"}</button>)}</div>
+      <div className="content-area">{projectView === "overview" ? <>
+        <section className="hero-card"><div><span className="eyebrow">CURRENT MISSION</span><h2>{stageNames[project.stage]}</h2><p>{project.premise}</p><div className="progress"><i style={{ width: `${project.progress}%` }}></i></div><small>{project.progress}% · 已完成 {project.currentChapter}/{project.totalChapters} {unit}</small></div><div className="hero-stat"><strong>{wordLabel(completedWords)}</strong><span>已生成字数</span></div></section>
+        <section className="stats-row"><article><span>目标篇幅</span><strong>{wordLabel(project.targetWords)}</strong></article><article><span>完成内容</span><strong>{project.currentChapter} / {project.totalChapters}</strong></article><article><span>结构化记忆</span><strong>{bundle.memory.length}</strong></article><article><span>待重分析</span><strong>{bundle.chapters.filter((item) => item.analysisStatus === "stale").length}</strong></article></section>
+        {project.kind === "short" && bundle.shortSpec && <section className="concept-strip"><div><span>目标情绪</span><b>{bundle.shortSpec.targetEmotion}</b></div><div><span>叙事视角</span><b>{bundle.shortSpec.pointOfView}</b></div><div><span>核心反转</span><b>{bundle.shortSpec.coreReversal || "等待生成"}</b></div></section>}
+        <section className="section-block"><div className="section-title"><div><span className="eyebrow">CORE DOCUMENTS</span><h2>核心文档</h2></div></div><div className="card-grid">{bundle.artifacts.map((artifact) => <article className="document-card" key={artifact.id}><div><span>V{artifact.version}</span><button onClick={() => void removeEntity("artifact", artifact.id, artifact.title)}>删除</button></div><h3>{artifact.title}</h3><p>{artifact.content.replace(/[#*]/g, "").slice(0, 130)}…</p><button className="text-button" onClick={() => setActiveArtifact(artifact)}>打开文档 →</button></article>)}{!bundle.artifacts.length && <div className="muted-card">点击“生成下一步”创建首份核心文档。</div>}</div></section>
+        <section className="section-block"><div className="section-title"><div><span className="eyebrow">RECENT RUNS</span><h2>生成记录</h2></div></div><div className="run-list">{bundle.runs.slice(0, 6).map((run) => <div key={run.id}><i className={run.status}></i><span><b>{stageNames[run.stage] || run.stage}</b><small>{run.message}</small></span><time>{dateLabel(run.createdAt)}</time><button onClick={() => void removeEntity("run", run.id, run.message)}>删除</button></div>)}</div></section>
+      </> : projectView === "chapters" ? <section className="section-block"><div className="section-title"><div><span className="eyebrow">VERSIONED MANUSCRIPT</span><h2>{unit}节工坊</h2></div><p>可编辑正文与细纲；保存后不会自动覆盖记忆，需要手动重新分析。</p></div><div className="chapter-list">{bundle.chapters.map((chapter) => <article key={chapter.id} className={chapter.analysisStatus === "stale" ? "stale" : ""}><div className="chapter-number">{String(chapter.chapterNo).padStart(2, "0")}</div><div className="chapter-copy"><h3>{chapter.title || `未命名第${chapter.chapterNo}${unit}`}</h3><p>{chapter.outline}</p><small>{chapter.status === "complete" ? `${chapter.wordCount} 字 · 审稿 ${chapter.reviewScore}` : "等待生成"}{chapter.analysisStatus === "stale" && " · 摘要/记忆待重分析"}</small></div><div className="chapter-actions"><button onClick={() => void openChapter(chapter)}>编辑</button>{chapter.analysisStatus === "stale" && <button onClick={() => void reanalyze(chapter.id)}>重分析</button>}<button className="danger-link" onClick={() => void removeEntity("chapter", chapter.id, chapter.title)}>删除</button></div></article>)}</div></section> : projectView === "memory" ? <section className="section-block"><div className="section-title"><div><span className="eyebrow">STRUCTURED MEMORY</span><h2>故事记忆</h2></div></div><div className="memory-grid">{bundle.memory.map((item) => <article key={item.id}><div><span>{item.type}</span><em>{item.importance}</em></div><h3>{item.title}</h3><p>{item.content}</p><footer>第 {item.chapterNo} {unit}<button onClick={() => void removeEntity("memory", item.id, item.title)}>删除</button></footer></article>)}{!bundle.memory.length && <div className="muted-card">章节完成后会自动提取人物、伏笔、时间线与世界规则。</div>}</div></section> : <section className="section-block"><div className="section-title"><div><span className="eyebrow">QUALITY REVIEW</span><h2>质量审稿</h2></div></div><div className="issue-list">{bundle.issues.map((issue) => <article key={issue.id}><span className={`severity ${issue.severity}`}>{issue.severity}</span><div><h3>第 {issue.chapterNo} {unit} · {issue.category}</h3><p>{issue.message}</p></div><em>{issue.status}</em><button onClick={() => void removeEntity("issue", issue.id, issue.message)}>删除</button></article>)}</div></section>}</div>
+    </>;
   }
 
-  return (
-    <div className="studio-shell">
-      <aside className="left-sidebar">
-        <div className="brand-block">
-          <div className="brand-seal">青</div>
-          <div>
-            <strong>青龙小说助手</strong>
-            <span>LONGFORM STUDIO</span>
-          </div>
-        </div>
+  function renderScans() {
+    return <><header className="topbar"><div><span className="eyebrow">MARKET RESEARCH</span><h1>长篇扫榜研究</h1><p>真实公开榜单 · 独立 Chrome 档案 · 不绕过登录或验证码</p></div><div className="top-actions"><span className={`status-pill ${browserStatus?.status}`}>{browserStatus?.message || "浏览器状态未知"}</span><button className="primary" onClick={() => void api.launchBrowser().then((value) => { setBrowserStatus(value); notify("独立扫榜浏览器已启动"); }).catch(fail)}>启动独立浏览器</button></div></header><div className="content-area split-page"><aside className="scan-sidebar"><form className="panel-form" onSubmit={submitScan}><h2>新建扫榜任务</h2><label>平台<select value={scanForm.platform} onChange={(e) => setScanForm({ ...scanForm, platform: e.target.value as CreateScanJobInput["platform"] })}>{Object.entries(platformNames).map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label><label>榜单<select value={scanForm.rankType} onChange={(e) => setScanForm({ ...scanForm, rankType: e.target.value })}><option value="yuepiao">月票/收入榜</option><option value="hot">大热/阅读榜</option><option value="new">新书榜</option><option value="collect">收藏榜</option><option value="finish">完结榜</option><option value="click">点击榜</option></select></label><label>频道<select value={scanForm.channel} onChange={(e) => setScanForm({ ...scanForm, channel: e.target.value })}><option value="male">男频/全站</option><option value="female">女频</option></select></label><label>样本数<input type="number" min={10} max={100} value={scanForm.sampleLimit} onChange={(e) => setScanForm({ ...scanForm, sampleLimit: Number(e.target.value) })}/></label><button className="primary" disabled={busy}>创建并运行</button></form><h3 className="aside-heading">历史任务</h3><div className="scan-jobs">{scanJobs.map((job) => <button className={scanBundle?.job.id === job.id ? "selected" : ""} key={job.id} onClick={() => void api.scan(job.id).then(setScanBundle).catch(fail)}><span><b>{platformNames[job.platform]} · {job.rankType}</b><small>{job.message}</small></span><em className={job.status}>{job.progress}%</em></button>)}</div></aside><section className="scan-main">{scanBundle ? <><div className="scan-head"><div><span className={`status-pill ${scanBundle.job.status}`}>{scanBundle.job.status}</span><h2>{platformNames[scanBundle.job.platform]} · {scanBundle.job.rankType}</h2><p>{scanBundle.job.message}{scanBundle.job.error && ` · ${scanBundle.job.error}`}</p></div><div>{scanBundle.job.status === "running" && <button className="warning" onClick={() => void api.cancelScan(scanBundle.job.id).then(() => loadScans(scanBundle.job.id)).catch(fail)}>取消</button>}{["failed", "cancelled", "needs_user"].includes(scanBundle.job.status) && <button className="primary" onClick={() => { void api.runScan(scanBundle.job.id).then(setScanBundle).catch(fail); void loadScans(scanBundle.job.id); }}>重试</button>}<button className="danger-ghost" onClick={() => void removeEntity("scan_job", scanBundle.job.id, `${platformNames[scanBundle.job.platform]}扫榜`)}>删除</button></div></div><div className="scan-progress"><i style={{ width: `${scanBundle.job.progress}%` }}></i></div>{scanBundle.entries.length > 0 && <div className="table-wrap"><table><thead><tr><th>#</th><th>书名</th><th>作者</th><th>题材</th><th>字数</th><th>指标</th></tr></thead><tbody>{scanBundle.entries.map((entry) => <tr key={entry.id}><td>{entry.rank}</td><td>{entry.url ? <a href={entry.url} target="_blank">{entry.title}</a> : entry.title}</td><td>{entry.author || "待补"}</td><td>{entry.genre || "待补"}</td><td>{wordLabel(entry.wordCount)}</td><td>{entry.metricValue || "—"}</td></tr>)}</tbody></table></div>}{scanBundle.report && <article className="report"><div className="report-toolbar"><div><span className="eyebrow">GENERATED REPORT</span><h2>{scanBundle.report.title}</h2></div><label>关联到项目<select defaultValue="" onChange={(e) => e.target.value && api.attachReport(e.target.value, scanBundle.report!.id).then(() => notify("报告已关联到项目")).catch(fail)}><option value="">选择项目…</option>{projects.filter((project) => project.kind === "long").map((project) => <option value={project.id} key={project.id}>{project.title}</option>)}</select></label></div><pre>{scanBundle.report.content}</pre></article>}</> : <div className="empty-state"><h2>创建一次真实扫榜</h2><p>程序会打开隔离 Chrome，遇到登录或验证码时暂停等待你处理。</p></div>}</section></div></>;
+  }
 
-        <button className="new-project-button" onClick={() => setCreateOpen(true)}>
-          <span>＋</span> 新建长篇
-        </button>
+  function renderSkills() {
+    return <><header className="topbar"><div><span className="eyebrow">SKILL REGISTRY</span><h1>Skill 管理</h1><p>13 个上游 Skill · 草稿/发布/激活 · 手动检查 GitHub 更新</p></div><div className="top-actions"><button className="ghost" onClick={() => void api.checkSkillUpdates().then((result) => { notify(result.message); return refreshSkills(); }).catch(fail)}>检查上游更新</button><button className="primary" disabled={!editingVersion} onClick={createSkillDraft}>基于当前版本新建草稿</button></div></header><div className="content-area skill-layout"><aside className="skill-catalog">{skills.map((skill) => <button className={selectedSkill?.id === skill.id ? "selected" : ""} key={skill.id} onClick={() => void selectSkill(skill)}><i className={skill.enabled ? "on" : "off"}></i><span><b>{skill.name}</b><small>{skill.slug} · {skill.category}</small></span>{skill.executable && <em>可执行</em>}</button>)}</aside><section className="skill-editor">{selectedSkill && editingVersion ? <><div className="skill-head"><div><span className="eyebrow">{selectedSkill.slug}</span><h2>{selectedSkill.name}</h2><p>{selectedSkill.description}</p></div><label className="switch"><input type="checkbox" checked={selectedSkill.enabled} onChange={(e) => void api.enableSkill(selectedSkill.id, e.target.checked).then(() => refreshSkills(selectedSkill.id)).catch(fail)}/><span></span>{selectedSkill.enabled ? "已启用" : "已停用"}</label></div><div className="version-strip">{skillVersions.map((version) => <button className={editingVersion.id === version.id ? "selected" : ""} key={version.id} onClick={() => setEditingVersion(version)}><b>{version.version}</b><small>{version.source} · {version.status}</small>{selectedSkill.activeVersionId === version.id && <em>活动</em>}</button>)}</div><div className="skill-meta"><label>绑定模型<select value={editingVersion.modelProfileId || ""} disabled={editingVersion.source === "builtin"} onChange={(e) => setEditingVersion({ ...editingVersion, modelProfileId: e.target.value || null })}><option value="">默认模型</option>{profiles.map((profile) => <option value={profile.id} key={profile.id}>{profile.name}</option>)}</select></label><label>变更说明<input value={editingVersion.changelog} disabled={editingVersion.source === "builtin" || editingVersion.status === "published"} onChange={(e) => setEditingVersion({ ...editingVersion, changelog: e.target.value })}/></label></div><label className="editor-label">Markdown 指令<textarea className="skill-markdown" value={editingVersion.markdown} readOnly={editingVersion.source === "builtin" || editingVersion.status === "published"} onChange={(e) => setEditingVersion({ ...editingVersion, markdown: e.target.value })}/></label><details><summary>高级参数（JSON）</summary><div className="form-grid"><label>参数 JSON<textarea rows={5} value={editingVersion.parametersJson} readOnly={editingVersion.source === "builtin" || editingVersion.status === "published"} onChange={(e) => setEditingVersion({ ...editingVersion, parametersJson: e.target.value })}/></label><label>参考资料 JSON<textarea rows={5} value={editingVersion.referencesJson} readOnly={editingVersion.source === "builtin" || editingVersion.status === "published"} onChange={(e) => setEditingVersion({ ...editingVersion, referencesJson: e.target.value })}/></label></div></details><footer className="editor-actions">{editingVersion.id && editingVersion.status === "published" && selectedSkill.activeVersionId !== editingVersion.id && <button onClick={() => void api.activateSkill(selectedSkill.id, editingVersion.id).then(() => refreshSkills(selectedSkill.id)).catch(fail)}>激活此版本</button>}{editingVersion.source !== "builtin" && editingVersion.id && selectedSkill.activeVersionId !== editingVersion.id && <button className="danger-ghost" onClick={() => void removeEntity("skill_version", editingVersion.id, `${selectedSkill.name} ${editingVersion.version}`)}>删除版本</button>}{editingVersion.status === "draft" && <><button className="primary" onClick={() => void saveSkill()}>保存草稿</button>{editingVersion.id && <button className="primary accent" onClick={() => void publishSkill()}>发布并激活</button>}</>}</footer></> : <div className="empty-state"><h2>选择一个 Skill</h2></div>}</section></div></>;
+  }
 
-        <div className="project-switcher">
-          <label htmlFor="project-select">当前作品</label>
-          <div className="select-wrap">
-            <span className="book-dot">书</span>
-            <select
-              id="project-select"
-              value={bundle?.project.id || ""}
-              onChange={(event) => void selectProject(event.target.value)}
-            >
-              {projects.map((project) => <option key={project.id} value={project.id}>{project.title}</option>)}
-            </select>
-          </div>
-          {bundle && <small>{bundle.project.genre} · {formatWords(bundle.project.targetWords)}字</small>}
-        </div>
+  function renderModels() {
+    return <><header className="topbar"><div><span className="eyebrow">MODEL PROFILES</span><h1>模型档案</h1><p>不同 Skill 可绑定不同模型；API Key 只保存在 Windows 凭据库。</p></div></header><div className="content-area model-layout"><section className="profile-list">{profiles.map((profile) => <article key={profile.id}><div><span className={`status-dot ${profile.hasApiKey ? "connected" : ""}`}></span><div><h3>{profile.name} {profile.isDefault && <em>默认</em>}</h3><p>{profile.providerName} · {profile.model || "演示引擎"}</p><small>{profile.baseUrl}</small></div></div><div><button onClick={() => setProfileForm({ id: profile.id, name: profile.name, baseUrl: profile.baseUrl, model: profile.model, providerName: profile.providerName, apiKey: "", isDefault: profile.isDefault })}>编辑</button><button className="danger-link" onClick={() => void removeEntity("model_profile", profile.id, profile.name)}>删除</button></div></article>)}</section><form className="profile-form" onSubmit={saveProfile}><span className="eyebrow">{profileForm.id ? "EDIT PROFILE" : "NEW PROFILE"}</span><h2>{profileForm.id ? "编辑模型档案" : "添加模型档案"}</h2><label>档案名称<input value={profileForm.name} onChange={(e) => setProfileForm({ ...profileForm, name: e.target.value })}/></label><label>服务名称<input value={profileForm.providerName} onChange={(e) => setProfileForm({ ...profileForm, providerName: e.target.value })}/></label><label>Base URL<input value={profileForm.baseUrl} onChange={(e) => setProfileForm({ ...profileForm, baseUrl: e.target.value })}/></label><label>模型 ID<input value={profileForm.model} onChange={(e) => setProfileForm({ ...profileForm, model: e.target.value })} placeholder="留空使用桌面演示引擎"/></label><label>API Key<input type="password" value={profileForm.apiKey || ""} onChange={(e) => setProfileForm({ ...profileForm, apiKey: e.target.value })} placeholder={profileForm.id ? "留空则保留原值" : "仅存入系统凭据库"}/></label><label className="check"><input type="checkbox" checked={profileForm.isDefault} onChange={(e) => setProfileForm({ ...profileForm, isDefault: e.target.checked })}/>设为默认模型</label><div><button type="button" className="ghost" onClick={() => setProfileForm(initialProfile)}>清空</button><button className="primary" disabled={busy}>保存档案</button></div></form></div></>;
+  }
 
-        <nav className="primary-nav" aria-label="主要功能">
-          <p>创作空间</p>
-          {navItems.map((item) => (
-            <button
-              key={item.id}
-              className={view === item.id ? "active" : ""}
-              onClick={() => setView(item.id)}
-            >
-              <span>{item.icon}</span>{item.label}
-              {item.id === "review" && bundle?.issues.length ? <b>{bundle.issues.length}</b> : null}
-            </button>
-          ))}
-        </nav>
-
-        <div className="sidebar-library">
-          <p>写作资产</p>
-          {bundle?.artifacts.slice(0, 4).map((artifact) => (
-            <button key={artifact.id} onClick={() => setActiveArtifact(artifact)}>
-              <span>◇</span>
-              <div><strong>{artifact.title}</strong><small>v{artifact.version} · {artifact.locked ? "已锁定" : "可更新"}</small></div>
-            </button>
-          ))}
-          {!bundle?.artifacts.length && <div className="empty-assets">运行第一步后生成</div>}
-        </div>
-
-        <button className="sidebar-footer settings-trigger" onClick={() => void openSettings()}>
-          <span className="status-pulse" />
-          <div><strong>{bundle?.engine.provider || "生成引擎"}</strong><small>{bundle?.engine.mode === "connected" ? "模型已连接" : "演示模式可直接运行"}</small></div>
-          <b>设置</b>
-        </button>
-      </aside>
-
-      <main className="main-stage">
-        <header className="topbar">
-          <div>
-            <p className="eyebrow">{bundle?.project.platform || "长篇创作"} · {stageNames[bundle?.project.stage || "setup"]}</p>
-            <h1>{view === "overview" ? "创作总览" : navItems.find((item) => item.id === view)?.label}</h1>
-          </div>
-          <div className="topbar-actions">
-            <button className="ghost-button" onClick={() => void handleExport()}>↓ 导出正文</button>
-            <button className="avatar-button" title="本地创作工作区">龙</button>
-          </div>
-        </header>
-
-        {error && <div className="notice error-notice"><span>!</span>{error}<button onClick={() => setError("")}>×</button></div>}
-
-        {bundle && view === "overview" && (
-          <>
-            <section className="novel-hero">
-              <div className="hero-copy">
-                <div className="hero-kicker"><span>正在创作</span><b>{stageNames[bundle.project.stage]}</b></div>
-                <h2>《{bundle.project.title}》</h2>
-                <p>{bundle.project.premise}</p>
-                <div className="hero-tags">
-                  <span>{bundle.project.genre}</span><span>{bundle.project.platform}</span><span>{bundle.project.tone.split("、")[0]}</span>
-                </div>
-              </div>
-              <div className="hero-progress">
-                <div
-                  className="progress-ring"
-                  style={{ "--progress-angle": `${bundle.project.progress * 3.6}deg` } as CSSProperties}
-                >
-                  <div><strong>{bundle.project.progress}</strong><span>%</span></div>
-                </div>
-                <p>全书进度</p>
-                <small>已完成 {bundle.project.currentChapter} / {bundle.project.totalChapters} 章</small>
-              </div>
-              <div className="hero-metrics">
-                <div><span>已写字数</span><strong>{formatWords(totalWritten)}</strong><small>目标 {formatWords(bundle.project.targetWords)}</small></div>
-                <div><span>平均审稿</span><strong>{completedChapters.length ? Math.round(completedChapters.reduce((sum, item) => sum + item.reviewScore, 0) / completedChapters.length) : "—"}</strong><small>自动质量门禁</small></div>
-                <div><span>活跃记忆</span><strong>{bundle.memory.length}</strong><small>角色 · 伏笔 · 时间线</small></div>
-              </div>
-            </section>
-
-            <section className="workflow-section">
-              <div className="section-heading">
-                <div><p className="eyebrow">LONGFORM PIPELINE</p><h2>全流程创作链</h2></div>
-                <span>先纲后文 · 逐章提交 · 随时恢复</span>
-              </div>
-              <div className="workflow-grid">
-                {pipeline.map((step, index) => {
-                  const complete = currentStageIndex > index;
-                  const active = currentStageIndex === index;
-                  return (
-                    <article key={step.id} className={`workflow-card ${complete ? "complete" : ""} ${active ? "active" : ""}`}>
-                      <div className="workflow-number">{complete ? "✓" : step.short}</div>
-                      <div><strong>{step.title}</strong><p>{step.detail}</p></div>
-                      {active && <span className="current-label">当前</span>}
-                    </article>
-                  );
-                })}
-              </div>
-            </section>
-
-            <section className="content-grid">
-              <div className="panel chapter-panel">
-                <div className="panel-heading">
-                  <div><p className="eyebrow">CHAPTER QUEUE</p><h2>章节队列</h2></div>
-                  <button onClick={() => setView("chapters")}>查看全部 →</button>
-                </div>
-                <div className="chapter-list">
-                  {bundle.chapters.slice(Math.max(0, bundle.project.currentChapter - 2), bundle.project.currentChapter + 4).map((chapter) => (
-                    <button key={chapter.id} className={`chapter-row ${chapter.status}`} onClick={() => setActiveChapter(chapter)}>
-                      <span className="chapter-index">{String(chapter.chapterNo).padStart(3, "0")}</span>
-                      <div><strong>{chapter.title}</strong><p>{chapter.outline}</p></div>
-                      <span className="chapter-score">{chapter.status === "complete" ? `${chapter.reviewScore}分` : chapter.chapterNo === bundle.project.currentChapter + 1 ? "下一章" : "待写"}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="panel memory-panel">
-                <div className="panel-heading">
-                  <div><p className="eyebrow">STORY MEMORY</p><h2>本章上下文包</h2></div>
-                  <button onClick={() => setView("memory")}>管理记忆 →</button>
-                </div>
-                <div className="memory-stack">
-                  {bundle.memory.slice(0, 5).map((item) => (
-                    <article key={item.id}>
-                      <span className={`memory-type ${item.type}`}>{item.type === "character" ? "人" : item.type === "foreshadow" ? "伏" : item.type === "timeline" ? "时" : item.type === "relationship" ? "系" : "设"}</span>
-                      <div><strong>{item.title}</strong><p>{item.content}</p></div>
-                      <b>{item.importance}</b>
-                    </article>
-                  ))}
-                </div>
-              </div>
-            </section>
-          </>
-        )}
-
-        {bundle && view === "chapters" && (
-          <section className="workspace-page">
-            <div className="workspace-intro"><div><p className="eyebrow">CHAPTER WORKSHOP</p><h2>从细纲到定稿，每章都有完整轨迹</h2></div><span>{bundle.chapters.length} 章已规划 · {completedChapters.length} 章已完成</span></div>
-            <div className="chapter-table">
-              <div className="chapter-table-head"><span>章节</span><span>细纲与目标</span><span>字数</span><span>审稿</span><span>状态</span></div>
-              {bundle.chapters.map((chapter) => (
-                <button key={chapter.id} onClick={() => setActiveChapter(chapter)}>
-                  <span><b>{String(chapter.chapterNo).padStart(3, "0")}</b><strong>{chapter.title}</strong></span>
-                  <span>{chapter.outline}</span>
-                  <span>{chapter.wordCount ? chapter.wordCount.toLocaleString("zh-CN") : "—"}</span>
-                  <span className={chapter.reviewScore >= 90 ? "good-score" : ""}>{chapter.reviewScore || "—"}</span>
-                  <span><i className={`status-dot ${chapter.status}`} />{chapter.status === "complete" ? "已定稿" : "待创作"}</span>
-                </button>
-              ))}
-            </div>
-          </section>
-        )}
-
-        {bundle && view === "memory" && (
-          <section className="workspace-page">
-            <div className="workspace-intro"><div><p className="eyebrow">LONGFORM MEMORY</p><h2>只把写对下一章所需的信息送进模型</h2></div><span>按重要度分层召回</span></div>
-            <div className="memory-board">
-              {(["character", "foreshadow", "timeline", "world", "relationship"] as const).map((type) => {
-                const typeItems = bundle.memory.filter((item) => item.type === type);
-                const labels = { character: "角色状态", foreshadow: "伏笔债务", timeline: "时间线", world: "世界规则", relationship: "关系变化" };
-                return (
-                  <section key={type}>
-                    <header><span className={`memory-type ${type}`}>{labels[type].slice(0, 1)}</span><div><strong>{labels[type]}</strong><small>{typeItems.length} 条权威记忆</small></div></header>
-                    {typeItems.length ? typeItems.map((item) => (
-                      <article key={item.id}><div><strong>{item.title}</strong><span>第 {item.chapterNo} 章</span></div><p>{item.content}</p><footer><span>{item.state}</span><b>重要度 {item.importance}</b></footer></article>
-                    )) : <div className="column-empty">后续章节将自动提取</div>}
-                  </section>
-                );
-              })}
-            </div>
-          </section>
-        )}
-
-        {bundle && view === "review" && (
-          <section className="workspace-page">
-            <div className="workspace-intro"><div><p className="eyebrow">QUALITY GATE</p><h2>一致性先程序化，文学质量再交给模型</h2></div><span>{bundle.issues.filter((item) => item.status === "open").length} 个待处理问题</span></div>
-            <div className="review-grid">
-              <div className="review-score-card"><span>全书健康度</span><strong>{completedChapters.length ? Math.round(completedChapters.reduce((sum, item) => sum + item.reviewScore, 0) / completedChapters.length) : 0}</strong><p>人物状态、时间线、伏笔和文风综合评分</p><div><i style={{ width: `${completedChapters.length ? Math.round(completedChapters.reduce((sum, item) => sum + item.reviewScore, 0) / completedChapters.length) : 0}%` }} /></div></div>
-              <div className="review-checks">
-                {[
-                  ["大纲门禁", "所有正文均有对应章节细纲", "通过"],
-                  ["人物一致性", `${bundle.memory.filter((item) => item.type === "character").length} 条角色状态参与召回`, "通过"],
-                  ["伏笔检查", `${bundle.memory.filter((item) => item.type === "foreshadow" && item.state !== "closed").length} 条期待债正在追踪`, "跟踪中"],
-                  ["AI 痕迹", "机械排比、总结句和重复开场局部扫描", "通过"],
-                ].map(([title, detail, status]) => <article key={title}><span>✓</span><div><strong>{title}</strong><p>{detail}</p></div><b>{status}</b></article>)}
-              </div>
-              <div className="issue-list panel">
-                <div className="panel-heading"><div><p className="eyebrow">REVIEW LOG</p><h2>最近审稿记录</h2></div></div>
-                {bundle.issues.map((issue) => <article key={issue.id}><span>{issue.severity}</span><div><strong>第 {issue.chapterNo} 章 · {issue.category}</strong><p>{issue.message}</p></div><b>{issue.status === "resolved" ? "已修复" : "待处理"}</b></article>)}
-                {!bundle.issues.length && <div className="large-empty">完成第一章后生成审稿记录</div>}
-              </div>
-            </div>
-          </section>
-        )}
-      </main>
-
-      <aside className="right-rail">
-        <section className="run-console">
-          <div className="console-header">
-            <div><span className={busy ? "status-pulse working" : "status-pulse"} /><strong>自动创作台</strong></div>
-            <span>{busy ? "运行中" : autoRun ? "等待下一步" : "待命"}</span>
-          </div>
-          <div className="next-task">
-            <p>下一项任务</p>
-            <strong>{bundle?.project.stage === "setup" ? "建立故事圣经" : bundle?.project.stage === "outline" ? "生成全书大纲与滚动细纲" : bundle?.project.stage === "review" ? "执行全书终审" : bundle?.project.stage === "finished" ? "作品已完成" : `撰写第 ${Number(bundle?.project.currentChapter || 0) + 1} 章`}</strong>
-            <span>{bundle?.project.stage === "drafting" ? "上下文召回 → 正文 → 事实提取 → 审稿" : "结构化生成 → Schema 校验 → 版本提交"}</span>
-          </div>
-          {autoRun ? (
-            <button className="primary-run stop" onClick={stopAuto}><span>Ⅱ</span> 暂停自动生成</button>
-          ) : (
-            <button className="primary-run" onClick={startAuto} disabled={busy || bundle?.project.stage === "finished"}><span>▶</span> 自动运行到完成</button>
-          )}
-          <button className="secondary-run" onClick={() => void generateStep()} disabled={busy || autoRun || bundle?.project.stage === "finished"}>{busy ? "正在生成…" : "仅执行下一步"}</button>
-          <div className="guardrail-list">
-            <div><span>细纲门禁</span><b>已开启</b></div>
-            <div><span>失败重试</span><b>最多 3 次</b></div>
-            <div><span>提交方式</span><b>逐章串行</b></div>
-          </div>
-          <div className={`engine-mode ${bundle?.engine.mode}`}>
-            <span>{bundle?.engine.mode === "connected" ? "AI" : "DEMO"}</span>
-            <div><strong>{bundle?.engine.provider}</strong><p>{bundle?.engine.mode === "connected" ? "真实模型生成已启用" : "配置服务端模型变量后自动切换"}</p></div>
-          </div>
-        </section>
-
-        <section className="activity-feed">
-          <div className="rail-heading"><strong>运行记录</strong><span>实时</span></div>
-          <div className="activity-line" />
-          {bundle?.runs.slice(0, 5).map((run, index) => (
-            <article key={run.id}>
-              <span className={run.status === "failed" ? "failed" : index === 0 ? "latest" : ""}>{run.status === "failed" ? "!" : "✓"}</span>
-              <div><strong>{run.message}</strong><p>{run.provider}{run.tokens ? ` · ${run.tokens.toLocaleString("zh-CN")} tokens` : ""}</p><small>{index === 0 ? "刚刚" : `${index + 1} 项之前`}</small></div>
-            </article>
-          ))}
-        </section>
-
-        <section className="method-note">
-          <span>法</span>
-          <div><strong>继承 oh-story 方法论</strong><p>先情绪、后故事；先大纲、后正文；只加载写对本章所需的信息。</p></div>
-        </section>
-      </aside>
-
-      {createOpen && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="create-title" onMouseDown={(event) => event.target === event.currentTarget && setCreateOpen(false)}>
-          <form className="create-modal" onSubmit={submitProject}>
-            <header><div><p className="eyebrow">NEW LONGFORM PROJECT</p><h2 id="create-title">从一个念头，长成一整部小说</h2></div><button type="button" onClick={() => setCreateOpen(false)} aria-label="关闭">×</button></header>
-            <div className="form-grid">
-              <label><span>作品名</span><input required minLength={2} value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} placeholder="例如：长夜燃灯" /></label>
-              <label><span>目标平台</span><select value={form.platform} onChange={(event) => setForm({ ...form, platform: event.target.value })}><option>番茄小说</option><option>起点中文网</option><option>晋江文学城</option><option>七猫小说</option><option>其他</option></select></label>
-              <label><span>题材类型</span><input value={form.genre} onChange={(event) => setForm({ ...form, genre: event.target.value })} /></label>
-              <label><span>预计字数</span><select value={form.targetWords} onChange={(event) => setForm({ ...form, targetWords: Number(event.target.value) })}><option value={150000}>15 万字</option><option value={300000}>30 万字</option><option value={500000}>50 万字</option><option value={1000000}>100 万字</option></select></label>
-              <label className="wide"><span>一句话创意</span><textarea required minLength={12} value={form.premise} onChange={(event) => setForm({ ...form, premise: event.target.value })} placeholder="主角是谁、想要什么、遇到什么阻碍，以及最特别的反转……" /></label>
-              <label className="wide"><span>情绪与节奏</span><input value={form.tone} onChange={(event) => setForm({ ...form, tone: event.target.value })} /></label>
-            </div>
-            <footer><p>创建后先生成故事圣经，不会直接失控写正文。</p><div><button type="button" onClick={() => setCreateOpen(false)}>取消</button><button type="submit" disabled={busy}>{busy ? "正在创建…" : "建立小说工程"}</button></div></footer>
-          </form>
-        </div>
-      )}
-
-      {settingsOpen && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="settings-title" onMouseDown={(event) => event.target === event.currentTarget && setSettingsOpen(false)}>
-          <form className="create-modal settings-modal" onSubmit={submitSettings}>
-            <header><div><p className="eyebrow">LOCAL MODEL SETTINGS</p><h2 id="settings-title">桌面模型设置</h2></div><button type="button" onClick={() => setSettingsOpen(false)} aria-label="关闭">×</button></header>
-            <div className="form-grid">
-              <label className="wide"><span>OpenAI-compatible 接口地址</span><input value={modelSettings.baseUrl} onChange={(event) => setModelSettings({ ...modelSettings, baseUrl: event.target.value })} placeholder="https://api.openai.com/v1" /></label>
-              <label><span>模型 ID</span><input value={modelSettings.model} onChange={(event) => setModelSettings({ ...modelSettings, model: event.target.value })} placeholder="留空则使用演示引擎" /></label>
-              <label><span>显示名称</span><input value={modelSettings.providerName} onChange={(event) => setModelSettings({ ...modelSettings, providerName: event.target.value })} placeholder="例如：我的写作模型" /></label>
-              <label className="wide"><span>API Key</span><input type="password" value={modelSettings.apiKey || ""} onChange={(event) => setModelSettings({ ...modelSettings, apiKey: event.target.value })} placeholder={modelSettings.hasApiKey ? "已保存；留空保持不变" : "仅保存在本机应用数据目录"} autoComplete="off" /></label>
-            </div>
-            <footer><p>密钥不会进入小说正文或 Web 版本。清空模型 ID 可返回演示模式。</p><div><button type="button" onClick={() => setSettingsOpen(false)}>取消</button><button type="submit" disabled={busy}>{busy ? "保存中…" : "保存设置"}</button></div></footer>
-          </form>
-        </div>
-      )}
-
-      {activeArtifact && (
-        <div className="drawer-backdrop" onMouseDown={(event) => event.target === event.currentTarget && setActiveArtifact(null)}>
-          <aside className="document-drawer">
-            <header><div><p>{activeArtifact.kind.toUpperCase()}</p><h2>{activeArtifact.title}</h2><span>版本 {activeArtifact.version} · {activeArtifact.locked ? "已锁定" : "由工作流维护"}</span></div><button onClick={() => setActiveArtifact(null)}>×</button></header>
-            <article>{activeArtifact.content}</article>
-          </aside>
-        </div>
-      )}
-
-      {activeChapter && (
-        <div className="drawer-backdrop" onMouseDown={(event) => event.target === event.currentTarget && setActiveChapter(null)}>
-          <aside className="document-drawer chapter-drawer">
-            <header><div><p>CHAPTER {String(activeChapter.chapterNo).padStart(3, "0")}</p><h2>{activeChapter.title}</h2><span>{activeChapter.status === "complete" ? `${activeChapter.wordCount} 字 · 审稿 ${activeChapter.reviewScore} 分` : "细纲已就绪 · 等待创作"}</span></div><button onClick={() => setActiveChapter(null)}>×</button></header>
-            <section><h3>章节细纲</h3><p>{activeChapter.outline}</p></section>
-            <article>{activeChapter.content || "正文尚未生成。自动工作流运行到本章时，会依次完成上下文召回、正文写作、事实提取和质量审查。"}</article>
-          </aside>
-        </div>
-      )}
-
-      {toast && <div className="toast"><span>✓</span>{toast}</div>}
-    </div>
-  );
+  function renderTrash() {
+    return <><header className="topbar"><div><span className="eyebrow">RECYCLE BIN</span><h1>回收站</h1><p>删除内容不会自动清空，可以恢复或手动永久删除。</p></div><button className="danger-ghost" disabled={!trash.length} onClick={() => confirm("永久清空回收站？此操作无法撤销。") && api.emptyTrash().then(() => { setTrash([]); notify("回收站已清空"); void loadProjects(); }).catch(fail)}>永久清空</button></header><div className="content-area"><div className="trash-list">{trash.map((item) => <article key={item.id}><div className="trash-icon">♲</div><div><span>{entityNames[item.entityType] || item.entityType}</span><h3>{item.displayName}</h3><p>删除于 {dateLabel(item.deletedAt)}</p></div><div><button onClick={() => void api.restoreTrash(item.id).then(async () => { setTrash(await api.trash()); await loadProjects(); notify("已恢复"); }).catch(fail)}>恢复</button><button className="danger-link" onClick={() => confirm("永久删除后无法恢复，继续吗？") && api.permanentlyDelete(item.id).then(async () => { setTrash(await api.trash()); notify("已永久删除"); }).catch(fail)}>永久删除</button></div></article>)}{!trash.length && <div className="empty-state"><h2>回收站是空的</h2><p>这里的内容不会被自动清理。</p></div>}</div></div></>;
+  }
 }
