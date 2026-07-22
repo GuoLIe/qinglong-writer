@@ -44,6 +44,20 @@ LLM_PROVIDER_NAME=显示名称
 接口需要兼容 `POST /chat/completions`。密钥只保存在服务端环境，不会进入浏览器或数据库。
 未同时配置 `LLM_API_KEY` 和 `LLM_MODEL` 时，应用使用内置演示引擎。
 
+## Windows 桌面版
+
+桌面端使用 Tauri 2、React 和本地 SQLite。项目、章节、记忆与运行记录均保存在
+当前 Windows 用户的应用数据目录，不依赖浏览器或云端 D1。
+
+```bash
+npm run desktop:dev-app
+npm run desktop:build
+```
+
+桌面应用内可以打开“模型设置”，配置 OpenAI-compatible 接口、模型 ID 和 API Key；
+未配置时继续使用内置演示引擎。安装包由 Tauri 写入
+`src-tauri/target/release/bundle/nsis/`。
+
 ## 数据结构
 
 - `projects`：小说项目与工作流状态。

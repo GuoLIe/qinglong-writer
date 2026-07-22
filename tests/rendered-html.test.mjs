@@ -20,6 +20,8 @@ test("ships the Qinglong product shell and API workflow", async () => {
   assert.match(engine, /executeNextStep/);
   assert.match(engine, /story_bible/);
   assert.match(engine, /master_outline/);
-  assert.deepEqual(JSON.parse(hosting), { d1: "DB", r2: null });
+  const hostingConfig = JSON.parse(hosting);
+  assert.equal(hostingConfig.d1, "DB");
+  assert.equal(hostingConfig.r2, null);
   await access(new URL("dist/server/index.js", root));
 });

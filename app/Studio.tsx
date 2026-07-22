@@ -2,6 +2,14 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react";
 import type { Chapter, CreateProjectInput, ProjectBundle, StoryArtifact, StoryProject } from "@/lib/story/types";
+import {
+  desktopApi,
+  desktopExport,
+  getDesktopModelSettings,
+  isDesktop,
+  saveDesktopModelSettings,
+  type DesktopModelSettings,
+} from "@/desktop/bridge";
 
 type View = "overview" | "chapters" | "memory" | "review";
 
@@ -46,6 +54,7 @@ function stageIndex(stage: string) {
 }
 
 async function api<T>(url: string, options?: RequestInit): Promise<T> {
+  if (isDesktop()) return desktopApi<T>(url, options);
   const response = await fetch(url, {
     ...options,
     headers: { "content-type": "application/json", ...(options?.headers ?? {}) },
@@ -68,6 +77,15 @@ export function Studio() {
   const [form, setForm] = useState<CreateProjectInput>(initialForm);
   const [activeArtifact, setActiveArtifact] = useState<StoryArtifact | null>(null);
   const [activeChapter, setActiveChapter] = useState<Chapter | null>(null);
+  const [desktopMode] = useState(() => isDesktop());
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [modelSettings, setModelSettings] = useState<DesktopModelSettings>({
+    baseUrl: "https://api.openai.com/v1",
+    model: "",
+    providerName: "",
+    hasApiKey: false,
+    apiKey: "",
+  });
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const refreshProjects = useCallback(async (selectId?: string) => {
@@ -180,6 +198,48 @@ export function Studio() {
     }
   };
 
+  const handleExport = async () => {
+    if (!bundle) return;
+    if (!isDesktop()) {
+      window.open(`/api/projects/${bundle.project.id}/export`, "_blank");
+      return;
+    }
+    try {
+      const path = await desktopExport(bundle.project);
+      if (path) {
+        setToast(`正文已导出到 ${path}`);
+        setTimeout(() => setToast(""), 5000);
+      }
+    } catch (exportError) {
+      setError(exportError instanceof Error ? exportError.message : "导出失败");
+    }
+  };
+
+  const openSettings = async () => {
+    try {
+      const settings = await getDesktopModelSettings();
+      setModelSettings({ ...settings, apiKey: "" });
+      setSettingsOpen(true);
+    } catch (settingsError) {
+      setError(settingsError instanceof Error ? settingsError.message : "无法读取模型设置");
+    }
+  };
+
+  const submitSettings = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    try {
+      await saveDesktopModelSettings(modelSettings);
+      setSettingsOpen(false);
+      setToast(modelSettings.model ? "模型设置已保存" : "已切换到内置演示引擎");
+      if (bundle) await refreshProjects(bundle.project.id);
+    } catch (settingsError) {
+      setError(settingsError instanceof Error ? settingsError.message : "保存模型设置失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const completedChapters = useMemo(
     () => bundle?.chapters.filter((chapter) => chapter.status === "complete") ?? [],
     [bundle?.chapters],
@@ -252,10 +312,14 @@ export function Studio() {
           {!bundle?.artifacts.length && <div className="empty-assets">运行第一步后生成</div>}
         </div>
 
-        <div className="sidebar-footer">
+        {desktopMode ? <button className="sidebar-footer settings-trigger" onClick={() => void openSettings()}>
           <span className="status-pulse" />
           <div><strong>{bundle?.engine.provider || "生成引擎"}</strong><small>{bundle?.engine.mode === "connected" ? "模型已连接" : "演示模式可直接运行"}</small></div>
-        </div>
+          <b>设置</b>
+        </button> : <div className="sidebar-footer">
+          <span className="status-pulse" />
+          <div><strong>{bundle?.engine.provider || "生成引擎"}</strong><small>{bundle?.engine.mode === "connected" ? "模型已连接" : "演示模式可直接运行"}</small></div>
+        </div>}
       </aside>
 
       <main className="main-stage">
@@ -265,7 +329,7 @@ export function Studio() {
             <h1>{view === "overview" ? "创作总览" : navItems.find((item) => item.id === view)?.label}</h1>
           </div>
           <div className="topbar-actions">
-            <button className="ghost-button" onClick={() => bundle && window.open(`/api/projects/${bundle.project.id}/export`, "_blank")}>↓ 导出正文</button>
+            <button className="ghost-button" onClick={() => void handleExport()}>↓ 导出正文</button>
             <button className="avatar-button" title="本地创作工作区">龙</button>
           </div>
         </header>
@@ -475,6 +539,21 @@ export function Studio() {
               <label className="wide"><span>情绪与节奏</span><input value={form.tone} onChange={(event) => setForm({ ...form, tone: event.target.value })} /></label>
             </div>
             <footer><p>创建后先生成故事圣经，不会直接失控写正文。</p><div><button type="button" onClick={() => setCreateOpen(false)}>取消</button><button type="submit" disabled={busy}>{busy ? "正在创建…" : "建立小说工程"}</button></div></footer>
+          </form>
+        </div>
+      )}
+
+      {settingsOpen && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="settings-title" onMouseDown={(event) => event.target === event.currentTarget && setSettingsOpen(false)}>
+          <form className="create-modal settings-modal" onSubmit={submitSettings}>
+            <header><div><p className="eyebrow">LOCAL MODEL SETTINGS</p><h2 id="settings-title">桌面模型设置</h2></div><button type="button" onClick={() => setSettingsOpen(false)} aria-label="关闭">×</button></header>
+            <div className="form-grid">
+              <label className="wide"><span>OpenAI-compatible 接口地址</span><input value={modelSettings.baseUrl} onChange={(event) => setModelSettings({ ...modelSettings, baseUrl: event.target.value })} placeholder="https://api.openai.com/v1" /></label>
+              <label><span>模型 ID</span><input value={modelSettings.model} onChange={(event) => setModelSettings({ ...modelSettings, model: event.target.value })} placeholder="留空则使用演示引擎" /></label>
+              <label><span>显示名称</span><input value={modelSettings.providerName} onChange={(event) => setModelSettings({ ...modelSettings, providerName: event.target.value })} placeholder="例如：我的写作模型" /></label>
+              <label className="wide"><span>API Key</span><input type="password" value={modelSettings.apiKey || ""} onChange={(event) => setModelSettings({ ...modelSettings, apiKey: event.target.value })} placeholder={modelSettings.hasApiKey ? "已保存；留空保持不变" : "仅保存在本机应用数据目录"} autoComplete="off" /></label>
+            </div>
+            <footer><p>密钥不会进入小说正文或 Web 版本。清空模型 ID 可返回演示模式。</p><div><button type="button" onClick={() => setSettingsOpen(false)}>取消</button><button type="submit" disabled={busy}>{busy ? "保存中…" : "保存设置"}</button></div></footer>
           </form>
         </div>
       )}
