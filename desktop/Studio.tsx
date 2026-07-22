@@ -1,15 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react";
-import type { Chapter, CreateProjectInput, ProjectBundle, StoryArtifact, StoryProject } from "@/lib/story/types";
+import type { Chapter, CreateProjectInput, ProjectBundle, StoryArtifact, StoryProject } from "./types";
 import {
   desktopApi,
   desktopExport,
   getDesktopModelSettings,
-  isDesktop,
   saveDesktopModelSettings,
   type DesktopModelSettings,
-} from "@/desktop/bridge";
+} from "./bridge";
 
 type View = "overview" | "chapters" | "memory" | "review";
 
@@ -54,14 +53,7 @@ function stageIndex(stage: string) {
 }
 
 async function api<T>(url: string, options?: RequestInit): Promise<T> {
-  if (isDesktop()) return desktopApi<T>(url, options);
-  const response = await fetch(url, {
-    ...options,
-    headers: { "content-type": "application/json", ...(options?.headers ?? {}) },
-  });
-  const payload = await response.json() as T & { error?: string };
-  if (!response.ok) throw new Error(payload.error || "请求失败");
-  return payload;
+  return desktopApi<T>(url, options);
 }
 
 export function Studio() {
@@ -77,7 +69,6 @@ export function Studio() {
   const [form, setForm] = useState<CreateProjectInput>(initialForm);
   const [activeArtifact, setActiveArtifact] = useState<StoryArtifact | null>(null);
   const [activeChapter, setActiveChapter] = useState<Chapter | null>(null);
-  const [desktopMode] = useState(() => isDesktop());
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [modelSettings, setModelSettings] = useState<DesktopModelSettings>({
     baseUrl: "https://api.openai.com/v1",
@@ -200,10 +191,6 @@ export function Studio() {
 
   const handleExport = async () => {
     if (!bundle) return;
-    if (!isDesktop()) {
-      window.open(`/api/projects/${bundle.project.id}/export`, "_blank");
-      return;
-    }
     try {
       const path = await desktopExport(bundle.project);
       if (path) {
@@ -312,14 +299,11 @@ export function Studio() {
           {!bundle?.artifacts.length && <div className="empty-assets">运行第一步后生成</div>}
         </div>
 
-        {desktopMode ? <button className="sidebar-footer settings-trigger" onClick={() => void openSettings()}>
+        <button className="sidebar-footer settings-trigger" onClick={() => void openSettings()}>
           <span className="status-pulse" />
           <div><strong>{bundle?.engine.provider || "生成引擎"}</strong><small>{bundle?.engine.mode === "connected" ? "模型已连接" : "演示模式可直接运行"}</small></div>
           <b>设置</b>
-        </button> : <div className="sidebar-footer">
-          <span className="status-pulse" />
-          <div><strong>{bundle?.engine.provider || "生成引擎"}</strong><small>{bundle?.engine.mode === "connected" ? "模型已连接" : "演示模式可直接运行"}</small></div>
-        </div>}
+        </button>
       </aside>
 
       <main className="main-stage">

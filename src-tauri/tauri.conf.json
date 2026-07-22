@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "com.qinglong.storyassistant",
   "build": {
-    "beforeDevCommand": "npm run desktop:dev",
+    "beforeDevCommand": "npm run dev:ui",
     "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "npm run desktop:build-ui",
+    "beforeBuildCommand": "npm run build:ui",
     "frontendDist": "../desktop-dist"
   },
   "app": {

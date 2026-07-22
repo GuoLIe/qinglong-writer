@@ -10,14 +10,6 @@
 !.yarn/releases
 !.yarn/versions
 
-# testing
-/coverage
-
-# next.js
-/.next/
-/.vinext/
-/out/
-
 # misc
 .DS_Store
 *.pem
@@ -28,25 +20,10 @@ yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# env files (can opt-in for committing if needed)
-.env*
-!.env.example
-
-# vercel
-.vercel
-
 # typescript
-next-env.d.ts
-/dist/
 /desktop-dist/
 /src-tauri/target/
-/.wrangler/
-/outputs/
-/work/
 *.tsbuildinfo
 
 # local development
 .devserver.*.log
-
-# upstream source is kept locally; the app carries the required attribution
-/vendor/

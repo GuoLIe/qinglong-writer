@@ -1,3 +1,4 @@
+/** 桌面界面与 Tauri 命令共享的数据契约。 */
 export type StoryStage = "setup" | "outline" | "drafting" | "review" | "finished";
 export type ProjectStatus = "ready" | "running" | "paused" | "failed" | "finished";
 

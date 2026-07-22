@@ -1,10 +1,4 @@
-import type { ProjectBundle, StoryProject } from "@/lib/story/types";
-
-declare global {
-  interface Window {
-    __TAURI_INTERNALS__?: unknown;
-  }
-}
+import type { ProjectBundle, StoryProject } from "./types";
 
 export interface DesktopModelSettings {
   baseUrl: string;
@@ -12,10 +6,6 @@ export interface DesktopModelSettings {
   providerName: string;
   hasApiKey: boolean;
   apiKey?: string;
-}
-
-export function isDesktop() {
-  return typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
 }
 
 async function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
