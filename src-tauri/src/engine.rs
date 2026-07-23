@@ -161,6 +161,98 @@ fn fallback_chapter(bundle: &ProjectBundle, chapter_no: i64) -> Result<Generated
     })
 }
 
+fn non_empty_string(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+fn integer_value(value: &Value, keys: &[&str]) -> Option<i64> {
+    keys.iter().find_map(|key| {
+        value.get(*key).and_then(|item| {
+            item.as_i64()
+                .or_else(|| item.as_str().and_then(|text| text.trim().parse::<i64>().ok()))
+        })
+    })
+}
+
+fn summary_from_content(content: &str) -> String {
+    let compact = content.split_whitespace().collect::<Vec<_>>().join("");
+    compact.chars().take(160).collect()
+}
+
+fn normalize_generated_chapter(
+    value: Value,
+    planned_title: &str,
+    chapter_no: i64,
+    provider: String,
+    tokens: i64,
+) -> Result<GeneratedChapter, String> {
+    if !value.is_object() {
+        return Err("模型返回格式错误：顶层必须是 JSON 对象".into());
+    }
+
+    let nested_chapter = value.get("chapter").filter(|item| item.is_object());
+    let title = non_empty_string(&value, &["title", "chapterTitle", "chapter_title"])
+        .or_else(|| nested_chapter.and_then(|item| non_empty_string(item, &["title", "chapterTitle"])))
+        .unwrap_or_else(|| planned_title.trim().to_string());
+    let content = non_empty_string(&value, &["content", "body", "text", "chapterContent", "chapter_content"])
+        .or_else(|| nested_chapter.and_then(|item| non_empty_string(item, &["content", "body", "text"])))
+        .ok_or_else(|| "模型返回格式错误：content 正文缺失或为空".to_string())?;
+    let summary = non_empty_string(&value, &["summary", "synopsis", "chapterSummary", "chapter_summary", "摘要"])
+        .or_else(|| value.pointer("/analysis/summary").and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty()).map(str::to_string))
+        .unwrap_or_else(|| summary_from_content(&content));
+
+    let raw_facts = value.get("facts")
+        .or_else(|| value.get("memories"))
+        .or_else(|| value.get("memory"))
+        .or_else(|| value.pointer("/analysis/facts"));
+    let mut facts = raw_facts.and_then(Value::as_array).map(|items| {
+        items.iter().enumerate().filter_map(|(index, item)| {
+            if !item.is_object() { return None; }
+            let raw_type = non_empty_string(item, &["type", "factType", "memoryType"]).unwrap_or_else(|| "timeline".into());
+            let fact_type = if ["character", "foreshadow", "timeline", "world", "relationship"].contains(&raw_type.as_str()) { raw_type } else { "timeline".into() };
+            let title = non_empty_string(item, &["title", "name", "subject"])
+                .unwrap_or_else(|| format!("第{chapter_no}章事实 {}", index + 1));
+            let fact_content = non_empty_string(item, &["content", "description", "detail", "value"])
+                .unwrap_or_else(|| summary.clone());
+            let importance = integer_value(item, &["importance", "priority", "weight"]).unwrap_or(70).clamp(1, 100);
+            Some(GeneratedFact { r#type: fact_type, title, content: fact_content, importance })
+        }).collect::<Vec<_>>()
+    }).unwrap_or_default();
+    if facts.is_empty() {
+        facts.push(GeneratedFact {
+            r#type: "timeline".into(),
+            title: format!("第{chapter_no}章进展"),
+            content: summary.clone(),
+            importance: 70,
+        });
+    }
+
+    let raw_review = value.get("review")
+        .or_else(|| value.get("evaluation"))
+        .or_else(|| value.get("qualityReview"))
+        .or_else(|| value.pointer("/analysis/review"));
+    let score = raw_review.and_then(|item| integer_value(item, &["score", "rating"])).unwrap_or(85).clamp(1, 100);
+    let note = raw_review.and_then(|item| {
+        item.as_str().map(str::to_string).or_else(|| non_empty_string(item, &["note", "comment", "conclusion", "message"]))
+    }).unwrap_or_else(|| "模型未附带审稿结论，已完成正文、摘要与基础结构校验。".into());
+    let category = raw_review.and_then(|item| non_empty_string(item, &["category", "dimension", "type"]))
+        .unwrap_or_else(|| "基础校验".into());
+
+    Ok(GeneratedChapter {
+        title,
+        content,
+        summary,
+        facts,
+        review: GeneratedReview { score, note, category },
+        provider,
+        tokens,
+    })
+}
+
 async fn generated_chapter(bundle: &ProjectBundle, chapter_no: i64, settings: &StoredModelSettings, skill_prompt: &str) -> Result<GeneratedChapter, String> {
     let chapter = bundle.chapters.iter().find(|item| item.chapter_no == chapter_no).ok_or_else(|| "章节细纲不存在".to_string())?;
     let bible = bundle.artifacts.iter().find(|item| item.kind == "story_bible" || item.kind == "short_concept").map(|item| item.content.as_str()).unwrap_or("无");
@@ -169,14 +261,10 @@ async fn generated_chapter(bundle: &ProjectBundle, chapter_no: i64, settings: &S
     let unit_name = if bundle.project.kind == "short" { "节" } else { "章" };
     let target = if bundle.project.kind == "short" { "800-1800" } else { "1800-2600" };
     let prompt = format!("撰写《{}》第{}{}。\n本节细纲：{}\n核心设定：{}\n近期内容：{}\n相关记忆：{}\n目标{}个中文字符。短篇必须保持单一核心反转与情绪递增，长篇必须延续主线。返回 JSON：{{\"title\":\"标题\",\"content\":\"正文\",\"summary\":\"摘要\",\"facts\":[{{\"type\":\"character|foreshadow|timeline|world|relationship\",\"title\":\"\",\"content\":\"\",\"importance\":80}}],\"review\":{{\"score\":90,\"note\":\"审稿结论\",\"category\":\"节奏\"}}}}。", bundle.project.title, chapter_no, unit_name, chapter.outline, bible.chars().take(4500).collect::<String>(), recent, memories, target);
-    let Some((mut value, provider, tokens)) = request_json_with_skill(settings, skill_prompt, prompt).await.map_err(|error| error.to_string())? else {
+    let Some((value, provider, tokens)) = request_json_with_skill(settings, skill_prompt, prompt).await.map_err(|error| error.to_string())? else {
         return fallback_chapter(bundle, chapter_no);
     };
-    let object = value.as_object_mut().ok_or_else(|| "模型返回格式错误：顶层必须是 JSON 对象".to_string())?;
-    object.insert("provider".into(), Value::String(provider));
-    object.insert("tokens".into(), Value::Number(tokens.into()));
-    let generated = serde_json::from_value::<GeneratedChapter>(value)
-        .map_err(|error| format!("模型返回格式错误：{}", error))?;
+    let generated = normalize_generated_chapter(value, &chapter.title, chapter_no, provider, tokens)?;
     if generated.title.trim().is_empty() || generated.content.trim().is_empty() || generated.summary.trim().is_empty() {
         return Err("模型返回格式错误：title、content 和 summary 不得为空".into());
     }
@@ -505,6 +593,38 @@ mod tests {
             provider_name: "测试服务".into(),
             api_key: "secret".into(),
         }
+    }
+
+    #[test]
+    fn generated_chapter_repairs_missing_summary() {
+        let generated = normalize_generated_chapter(
+            json!({
+                "title": "雨夜来信",
+                "content": "她拆开信封。里面只有一张写着明天日期的车票。",
+                "facts": [{"type": "timeline", "title": "收到来信", "content": "雨夜收到未来车票", "importance": 80}],
+                "review": {"score": 90, "note": "钩子明确", "category": "节奏"}
+            }),
+            "原定标题",
+            1,
+            "测试模型".into(),
+            120,
+        ).expect("repair missing summary");
+        assert!(generated.summary.contains("她拆开信封"));
+        assert_eq!(generated.provider, "测试模型");
+    }
+
+    #[test]
+    fn generated_chapter_repairs_optional_analysis_fields() {
+        let generated = normalize_generated_chapter(
+            json!({"chapter": {"content": "主角推开门，发现失踪的人一直等在屋内。"}}),
+            "门后的人",
+            3,
+            "测试模型".into(),
+            90,
+        ).expect("repair optional analysis fields");
+        assert_eq!(generated.title, "门后的人");
+        assert_eq!(generated.facts.len(), 1);
+        assert_eq!(generated.review.category, "基础校验");
     }
 
     #[test]
