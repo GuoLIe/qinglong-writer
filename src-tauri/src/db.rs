@@ -945,10 +945,18 @@ fn get_scan_report(connection:&Connection,job_id:&str)->Result<Option<ScanReport
 
 pub fn get_scan_bundle(connection:&Connection,job_id:&str)->Result<ScanBundle,String>{
     let job=get_scan_job(connection,job_id)?;
+    let decode_scan_text = |value: String| if job.platform == "fanqie" { crate::scan::decode_fanqie_text(&value) } else { value };
     let mut statement=connection.prepare("SELECT id,job_id,rank,book_id,title,author,genre,status,word_count,metric_name,metric_value,tags_json,intro,url FROM scan_entries WHERE job_id=? ORDER BY rank").map_err(|error|error.to_string())?;
-    let mapped=statement.query_map([job_id],|row|{let raw:String=row.get(11)?;Ok(ScanEntry{id:row.get(0)?,job_id:row.get(1)?,rank:row.get(2)?,book_id:row.get(3)?,title:row.get(4)?,author:row.get(5)?,genre:row.get(6)?,status:row.get(7)?,word_count:row.get(8)?,metric_name:row.get(9)?,metric_value:row.get(10)?,tags:serde_json::from_str(&raw).unwrap_or_default(),intro:row.get(12)?,url:row.get(13)?})}).map_err(|error|error.to_string())?;
+    let mapped=statement.query_map([job_id],|row|{let raw:String=row.get(11)?;Ok(ScanEntry{id:row.get(0)?,job_id:row.get(1)?,rank:row.get(2)?,book_id:row.get(3)?,title:decode_scan_text(row.get(4)?),author:decode_scan_text(row.get(5)?),genre:decode_scan_text(row.get(6)?),status:decode_scan_text(row.get(7)?),word_count:row.get(8)?,metric_name:decode_scan_text(row.get(9)?),metric_value:decode_scan_text(row.get(10)?),tags:serde_json::from_str(&raw).unwrap_or_default(),intro:decode_scan_text(row.get(12)?),url:row.get(13)?})}).map_err(|error|error.to_string())?;
     let entries=mapped.collect::<Result<Vec<_>,_>>().map_err(|error|error.to_string())?;
-    Ok(ScanBundle{job,entries,report:get_scan_report(connection,job_id)?})
+    let report = get_scan_report(connection,job_id)?.map(|mut report| {
+        if job.platform == "fanqie" {
+            report.title = decode_scan_text(report.title);
+            report.content = decode_scan_text(report.content);
+        }
+        report
+    });
+    Ok(ScanBundle{job,entries,report})
 }
 
 pub fn attach_scan_report(connection:&Connection,project_id:&str,report_id:&str)->Result<(),String>{
