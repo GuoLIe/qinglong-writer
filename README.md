@@ -74,3 +74,8 @@ src-tauri/target/release/bundle/nsis/
 
 本项目基于 [worldwonderer/oh-story-claudecode](https://github.com/worldwonderer/oh-story-claudecode)
 的写作流程和 Skill 体系开发。许可证和归因见 `THIRD_PARTY_NOTICES.md`。
+
+## 开发交接
+
+完整的软件设计、功能实现、数据结构、构建流程、已知限制和后续建议见
+[HANDOFF.md](HANDOFF.md)。

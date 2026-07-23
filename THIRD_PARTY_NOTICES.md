@@ -27,4 +27,4 @@ SOFTWARE.
 
 Upstream source: https://github.com/worldwonderer/oh-story-claudecode
 Upstream revision used for this implementation:
-`964d6bfdb7b78b225591e4b35bfa00d245d4f9a2`
+`b1e9ddb1c24dc62bda477daa606baf2967ec6922`
