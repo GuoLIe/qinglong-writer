@@ -117,8 +117,37 @@ pub async fn evaluate_page(url: &str, expression: &str, wait_ms: u64) -> Result<
     tokio::time::sleep(Duration::from_millis(wait_ms)).await;
     cdp_command(&mut stream, 3, "Runtime.evaluate", json!({"expression":"window.scrollTo(0, document.body.scrollHeight)","returnByValue":true})).await?;
     tokio::time::sleep(Duration::from_millis(900)).await;
-    let result = cdp_command(&mut stream, 4, "Runtime.evaluate", json!({"expression":expression,"returnByValue":true,"awaitPromise":true})).await?;
-    let value = result.pointer("/result/value").cloned().unwrap_or(Value::Null);
+    let mut value = Value::Null;
+    for attempt in 0..4 {
+        let result = cdp_command(
+            &mut stream,
+            4 + attempt,
+            "Runtime.evaluate",
+            json!({"expression":expression,"returnByValue":true,"awaitPromise":true}),
+        ).await?;
+        if let Some(exception) = result.get("exceptionDetails") {
+            let detail = exception.pointer("/exception/description").and_then(Value::as_str)
+                .or_else(|| exception.get("text").and_then(Value::as_str))
+                .unwrap_or("页面脚本执行失败");
+            let _ = stream.close(None).await;
+            return Err(format!("榜单页面脚本执行失败：{}", detail));
+        }
+        value = result.pointer("/result/value").cloned().unwrap_or(Value::Null);
+        let blocked = value.get("blocked").and_then(Value::as_bool).unwrap_or(false);
+        let has_items = value.get("items").and_then(Value::as_array).map(|items| !items.is_empty()).unwrap_or(false);
+        if blocked || has_items {
+            break;
+        }
+        if attempt < 3 {
+            tokio::time::sleep(Duration::from_millis(1_800)).await;
+            cdp_command(
+                &mut stream,
+                20 + attempt,
+                "Runtime.evaluate",
+                json!({"expression":"window.scrollTo(0, document.body.scrollHeight)","returnByValue":true}),
+            ).await?;
+        }
+    }
     let _ = stream.close(None).await;
     Ok(value)
 }

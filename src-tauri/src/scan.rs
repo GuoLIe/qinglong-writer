@@ -11,7 +11,10 @@ fn platform_url(job: &ScanJob) -> String {
         "fanqie" => {
             let channel = if job.channel == "female" { "0" } else { "1" };
             let rank = if job.rank_type == "new" { "1" } else { "2" };
-            format!("https://fanqienovel.com/rank/{}_{}_0", channel, rank)
+            // 番茄当前 `/rank/{channel}_{rank}_0` 只展示题材导航，不返回书籍；
+            // 使用当前公开榜单的首个题材入口，页面才会加载实际榜单条目。
+            let category = if job.channel == "female" { "1139" } else { "1141" };
+            format!("https://fanqienovel.com/rank/{}_{}_{}", channel, rank, category)
         }
         "qimao" => "https://www.qimao.com/paihang".into(),
         "jjwxc" => format!("https://www.jjwxc.net/topten.php?orderstr={}&t=0", if job.rank_type.chars().all(|c| c.is_ascii_digit()) { job.rank_type.as_str() } else { "12" }),
@@ -27,14 +30,15 @@ fn platform_label(platform: &str) -> &str {
 fn extraction_script(job: &ScanJob) -> String {
     let channel_text = if job.channel == "female" { "女生" } else { "男生" };
     let rank_text = match job.rank_type.as_str() { "new" | "newbook" => "新书榜", "finish" => "完结榜", "collect" | "favor" => "收藏榜", "monthly" | "yuepiao" => "月票榜", "update" => "更新榜", "click" => "点击榜", _ => "大热榜" };
+    let use_text_navigation = matches!(job.platform.as_str(), "qimao" | "ciweimao");
     let template = r#"(async()=>{
       const sleep=(ms)=>new Promise(r=>setTimeout(r,ms));
       function clickText(text){const nodes=[...document.querySelectorAll('a,button,li,span,div')];const el=nodes.find(e=>(e.innerText||'').trim()===text);if(el){el.click();return true}return false}
-      clickText('__CHANNEL__'); await sleep(700); clickText('__RANK__'); await sleep(1200);
+      if(__TEXT_NAVIGATION__){clickText('__CHANNEL__');await sleep(900);clickText('__RANK__');await sleep(1800)}
       window.scrollTo(0,document.body.scrollHeight); await sleep(900);
       const body=(document.body&&document.body.innerText||'').slice(0,6000);
       const blocked=/验证码|安全验证|人机验证|captcha|verify|滑块|访问异常|请求频繁|登录后继续/i.test(body);
-      if(blocked)return {blocked:true,reason:'页面要求登录或人工验证'};
+      if(blocked)return {blocked:true,reason:'页面要求人工验证或重新登录',pageTitle:document.title,pageUrl:location.href};
       const host=location.host; const seen=new Set(); const items=[];
       const patterns=/\/book\/|\/page\/|\/shuku\/|onebook\.php\?novelid=|\/book\//i;
       const anchors=[...document.querySelectorAll('a[href]')].filter(a=>patterns.test(a.getAttribute('href')||''));
@@ -60,9 +64,13 @@ fn extraction_script(job: &ScanJob) -> String {
         seen.add(title);items.push({rank:items.length+1,bookId:id,title,author,genre,status:/完结/.test(text)?'完结':'连载',wordText:words,metric,intro,url:href});
         if(items.length>=__LIMIT__)break;
       }
-      return {blocked:false,host,items,bodyLength:body.length};
+      return {blocked:false,host,items,bodyLength:body.length,pageTitle:document.title,pageUrl:location.href,readyState:document.readyState,anchorCount:document.querySelectorAll('a[href]').length,matchingAnchorCount:anchors.length};
     })()"#;
-    template.replace("__CHANNEL__", channel_text).replace("__RANK__", rank_text).replace("__LIMIT__", &job.sample_limit.to_string())
+    template
+        .replace("__CHANNEL__", channel_text)
+        .replace("__RANK__", rank_text)
+        .replace("__TEXT_NAVIGATION__", if use_text_navigation { "true" } else { "false" })
+        .replace("__LIMIT__", &job.sample_limit.to_string())
 }
 
 fn parse_number(text: &str) -> i64 {
@@ -89,7 +97,18 @@ fn entries_from_value(job: &ScanJob, value: Value) -> Result<Vec<ScanEntry>, Str
             metric_value: metric.into(), tags: Vec::new(), intro: item.get("intro").and_then(Value::as_str).unwrap_or("").into(), url: item.get("url").and_then(Value::as_str).unwrap_or("").into(),
         })
     }).collect::<Vec<_>>();
-    if entries.is_empty() { Err("没有提取到有效榜单条目；页面可能已改版或需要登录".into()) } else { Ok(entries) }
+    if entries.is_empty() {
+        let title = value.get("pageTitle").and_then(Value::as_str).unwrap_or("未知页面").chars().take(80).collect::<String>();
+        let url = value.get("pageUrl").and_then(Value::as_str).unwrap_or("未知地址").chars().take(180).collect::<String>();
+        let anchors = value.get("anchorCount").and_then(Value::as_i64).unwrap_or(0);
+        let matching = value.get("matchingAnchorCount").and_then(Value::as_i64).unwrap_or(0);
+        Err(format!(
+            "页面已打开，但多次等待后仍未识别到榜单书籍。当前页面：{}（{}）；页面链接 {} 个，候选书籍链接 {} 个。登录状态不是唯一原因，可先直接重试；若连续失败，页面提取规则可能需要更新。",
+            title, url, anchors, matching
+        ))
+    } else {
+        Ok(entries)
+    }
 }
 
 fn is_cancelled(state: &State<'_, db::AppState>, job_id: &str) -> bool {
@@ -125,6 +144,14 @@ pub async fn run_scan_job(state: State<'_, db::AppState>, job_id: String) -> Res
         }
     };
     if is_cancelled(&state, &job_id) { return cancel_result(&state, &job_id); }
+    let source_label = if job.platform == "fanqie" {
+        value.get("pageTitle")
+            .and_then(Value::as_str)
+            .filter(|label| !label.trim().is_empty())
+            .map(|label| label.trim().trim_end_matches("_番茄小说官网").trim().to_string())
+    } else {
+        None
+    };
     let entries = match entries_from_value(&job, value) {
         Ok(entries) => entries,
         Err(error) if error.starts_with("NEEDS_USER:") => {
@@ -150,9 +177,14 @@ pub async fn run_scan_job(state: State<'_, db::AppState>, job_id: String) -> Res
         let (settings, skill_prompt, _) = db::settings_for_skill(&connection, "story-long-scan", &state.settings_path)?;
         (settings, skill_prompt)
     };
-    let report_content = engine::analyze_scan(&job, &entries, &settings, &skill_prompt).await?;
+    let report_job = source_label.map(|label| {
+        let mut report_job = job.clone();
+        report_job.rank_type = label;
+        report_job
+    }).unwrap_or_else(|| job.clone());
+    let report_content = engine::analyze_scan(&report_job, &entries, &settings, &skill_prompt).await?;
     let connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
-    db::save_scan_report(&connection, &job_id, &format!("{}{}扫榜报告", platform_label(&job.platform), job.rank_type), &report_content, if entries.len() >= 15 { "ok" } else { "sparse" }, entries.len() as i64, None, None)?;
+    db::save_scan_report(&connection, &job_id, &format!("{}{}扫榜报告", platform_label(&report_job.platform), report_job.rank_type), &report_content, if entries.len() >= 15 { "ok" } else { "sparse" }, entries.len() as i64, None, None)?;
     db::update_scan_job(&connection, &job_id, "complete", 100, &format!("完成：{} 条有效数据", entries.len()), "")?;
     db::get_scan_bundle(&connection, &job_id)
 }
@@ -169,4 +201,69 @@ pub fn cancel_scan_job(state: State<'_, db::AppState>, job_id: String) -> Result
     let connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
     db::update_scan_job(&connection, &job_id, "cancelled", 0, "已请求取消", "")?;
     db::get_scan_job(&connection, &job_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn scan_job(platform: &str) -> ScanJob {
+        ScanJob {
+            id: "scan_test".into(),
+            platform: platform.into(),
+            rank_type: "yuepiao".into(),
+            channel: "male".into(),
+            sample_limit: 20,
+            detail_depth: "list".into(),
+            status: "running".into(),
+            progress: 30,
+            message: String::new(),
+            error: String::new(),
+            created_at: String::new(),
+            started_at: None,
+            finished_at: None,
+        }
+    }
+
+    #[test]
+    fn empty_page_error_reports_diagnostics_without_assuming_login() {
+        let error = entries_from_value(
+            &scan_job("fanqie"),
+            json!({
+                "items": [],
+                "pageTitle": "男频阅读榜",
+                "pageUrl": "https://fanqienovel.com/rank/1_2_0",
+                "anchorCount": 42,
+                "matchingAnchorCount": 0
+            }),
+        ).expect_err("empty extraction should fail");
+        assert!(error.contains("男频阅读榜"));
+        assert!(error.contains("页面链接 42 个"));
+        assert!(error.contains("登录状态不是唯一原因"));
+        assert!(!error.contains("需要登录"));
+    }
+
+    #[test]
+    fn direct_rank_urls_do_not_click_navigation_tabs() {
+        let fanqie_job = scan_job("fanqie");
+        let fanqie = extraction_script(&fanqie_job);
+        let qimao = extraction_script(&scan_job("qimao"));
+        assert!(fanqie.contains("if(false)"));
+        assert!(qimao.contains("if(true)"));
+        assert_eq!(platform_url(&fanqie_job), "https://fanqienovel.com/rank/1_2_1141");
+    }
+
+    #[test]
+    #[ignore = "requires the dedicated Chrome session on CDP port 9223"]
+    fn live_fanqie_extraction_smoke_test() {
+        let job = scan_job("fanqie");
+        let value = tauri::async_runtime::block_on(browser::evaluate_page(
+            &platform_url(&job),
+            &extraction_script(&job),
+            3_800,
+        )).expect("extract live Fanqie ranking page");
+        let entries = entries_from_value(&job, value).expect("parse live Fanqie ranking entries");
+        assert!(entries.len() >= 10, "expected at least 10 entries, got {}", entries.len());
+    }
 }

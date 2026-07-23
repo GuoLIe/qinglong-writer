@@ -335,7 +335,7 @@ Windows 网络环境中，更新器先使用 reqwest；若系统代理不被 req
 | 平台 | 标识 | 当前入口 |
 |---|---|---|
 | 起点 | `qidian` | 月票榜、三江等 URL 规则 |
-| 番茄 | `fanqie` | 男/女频榜单 URL 规则 |
+| 番茄 | `fanqie` | 男/女频榜单 URL；默认进入首个公开题材榜 |
 | 七猫 | `qimao` | 排行页 |
 | 晋江 | `jjwxc` | Topten 参数页 |
 | 刺猬猫 | `ciweimao` | 排行首页 |
@@ -371,6 +371,15 @@ sequenceDiagram
 - 用户目录：应用数据目录下的 `browser-profile`。
 - 不使用系统默认 Chrome Profile。
 - 启动参数包含 `--no-first-run`、`--no-default-browser-check`。
+
+页面提取的稳定性策略：
+
+- 起点、番茄和晋江使用明确榜单 URL 时，不再额外按文字点击频道或榜单标签，避免客户端路由重复跳转。
+- 番茄的 `_0` 聚合 URL 当前只返回题材导航，不返回书籍；男频默认进入公开题材 `1141`，女频默认进入 `1139`。
+- 七猫和刺猬猫的聚合排行页仍使用文字标签导航。
+- 页面首次返回零条目时不立即失败；同一页面最多提取 4 次，每次间隔 1.8 秒并再次滚动触发懒加载。
+- 连续零条目会记录当前页面标题、实际 URL、全部链接数和候选书籍链接数，不再直接推断用户未登录。
+- 明确检测到验证码、安全验证或“登录后继续”时才进入 `needs_user`。
 
 任务状态：`queued`、`running`、`needs_user`、`complete`、`failed`、`cancelled`。
 
@@ -559,7 +568,8 @@ browser-profile\           扫榜专用 Chrome 用户目录
 最近验证记录：
 
 - `npm.cmd run typecheck`：通过。
-- `cargo test --manifest-path src-tauri/Cargo.toml`：7/7 通过。
+- `cargo test --manifest-path src-tauri/Cargo.toml`：9/9 通过。
+- `live_fanqie_extraction_smoke_test`：使用独立 Chrome 现有登录态手动执行通过，真实提取 20 条。
 - `npm.cmd run build`：通过。
 - Release EXE 与 NSIS 安装包：生成成功。
 - 正式版桌面程序：已实机启动和检查。
