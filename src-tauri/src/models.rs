@@ -206,6 +206,7 @@ pub struct ModelProfile {
     pub provider_name: String,
     pub has_api_key: bool,
     pub is_default: bool,
+    pub request_interval_ms: i64,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -220,6 +221,8 @@ pub struct SaveModelProfileInput {
     pub provider_name: String,
     pub api_key: Option<String>,
     pub is_default: bool,
+    #[serde(default)]
+    pub request_interval_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -366,9 +369,13 @@ pub struct GeneratedAnalysis {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredModelSettings {
+    #[serde(default, skip_serializing)]
+    pub profile_id: String,
     pub base_url: String,
     pub model: String,
     pub provider_name: String,
+    #[serde(default)]
+    pub request_interval_ms: i64,
     #[serde(default, skip_serializing)]
     pub api_key: String,
 }
@@ -381,6 +388,7 @@ pub struct ModelSettings {
     pub provider_name: String,
     pub has_api_key: bool,
     pub api_key: Option<String>,
+    pub request_interval_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -419,13 +427,17 @@ mod tests {
     #[test]
     fn stored_settings_never_serialize_the_api_key() {
         let settings = StoredModelSettings {
+            profile_id: "model_test".into(),
             base_url: "https://example.com/v1".into(),
             model: "example-model".into(),
             provider_name: "Example".into(),
+            request_interval_ms: 3_000,
             api_key: "must-not-appear".into(),
         };
         let serialized = serde_json::to_string(&settings).expect("serialize settings");
         assert!(!serialized.contains("must-not-appear"));
         assert!(!serialized.contains("apiKey"));
+        assert!(!serialized.contains("model_test"));
+        assert!(serialized.contains("requestIntervalMs"));
     }
 }

@@ -4,7 +4,7 @@ import type {
   SkillUpdateResult, SkillVersion, StoryProject, TrashItem, UpdateChapterInput,
 } from "./types";
 
-export interface DesktopModelSettings { baseUrl: string; model: string; providerName: string; hasApiKey: boolean; apiKey?: string; }
+export interface DesktopModelSettings { baseUrl: string; model: string; providerName: string; hasApiKey: boolean; apiKey?: string; requestIntervalMs: number; }
 
 async function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   const { invoke: tauriInvoke } = await import("@tauri-apps/api/core");

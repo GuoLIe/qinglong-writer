@@ -25,8 +25,8 @@ export interface UpdateChapterInput { title: string; outline: string; content: s
 export interface ChapterRevision { id: string; chapterId: string; version: number; title: string; outline: string; content: string; summary: string; wordCount: number; reviewScore: number; source: string; createdAt: string; }
 
 export interface TrashItem { id: string; entityType: string; entityId: string; parentId: string | null; displayName: string; deletedAt: string; }
-export interface ModelProfile { id: string; name: string; baseUrl: string; model: string; providerName: string; hasApiKey: boolean; isDefault: boolean; createdAt: string; updatedAt: string; }
-export interface SaveModelProfileInput { id?: string; name: string; baseUrl: string; model: string; providerName: string; apiKey?: string; isDefault: boolean; }
+export interface ModelProfile { id: string; name: string; baseUrl: string; model: string; providerName: string; hasApiKey: boolean; isDefault: boolean; requestIntervalMs: number; createdAt: string; updatedAt: string; }
+export interface SaveModelProfileInput { id?: string; name: string; baseUrl: string; model: string; providerName: string; apiKey?: string; isDefault: boolean; requestIntervalMs: number; }
 
 export interface SkillDefinition { id: string; slug: string; name: string; description: string; category: string; enabled: boolean; executable: boolean; activeVersionId: string; upstreamVersion: string; upstreamCommit: string; }
 export interface SkillVersion { id: string; skillId: string; version: string; status: "draft" | "published"; source: "builtin" | "user" | "upstream"; markdown: string; referencesJson: string; parametersJson: string; modelProfileId: string | null; parentVersionId: string | null; changelog: string; checksum: string; createdAt: string; publishedAt: string | null; }

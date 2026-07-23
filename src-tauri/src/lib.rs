@@ -119,15 +119,24 @@ fn save_model_profile(state: State<'_, AppState>, input: SaveModelProfileInput) 
 #[tauri::command]
 fn get_model_settings(state: State<'_, AppState>) -> Result<ModelSettings, String> {
     let settings = db::read_settings(&state.settings_path)?;
-    Ok(ModelSettings { base_url: settings.base_url, model: settings.model, provider_name: settings.provider_name, has_api_key: !settings.api_key.is_empty(), api_key: None })
+    Ok(ModelSettings {
+        base_url: settings.base_url,
+        model: settings.model,
+        provider_name: settings.provider_name,
+        has_api_key: !settings.api_key.is_empty(),
+        api_key: None,
+        request_interval_ms: settings.request_interval_ms,
+    })
 }
 
 #[tauri::command]
 fn save_model_settings(state: State<'_, AppState>, settings: ModelSettings) -> Result<EngineInfo, String> {
     let current = db::read_settings(&state.settings_path)?;
     let stored = StoredModelSettings {
+        profile_id: current.profile_id,
         base_url: if settings.base_url.trim().is_empty() { "https://api.openai.com/v1".into() } else { settings.base_url.trim().trim_end_matches('/').to_string() },
         model: settings.model.trim().to_string(), provider_name: settings.provider_name.trim().to_string(),
+        request_interval_ms: settings.request_interval_ms.clamp(0, 300_000),
         api_key: settings.api_key.filter(|value| !value.trim().is_empty()).map(|value| value.trim().to_string()).unwrap_or(current.api_key),
     };
     db::write_settings(&state.settings_path, &stored)?;

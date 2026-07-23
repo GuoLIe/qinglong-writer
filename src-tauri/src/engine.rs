@@ -1,10 +1,16 @@
 use crate::{db, models::*};
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::{fmt, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 use tauri::State;
 
 const SYSTEM_PROMPT: &str = r#"你是青龙小说助手的长篇网文创作引擎。遵循以下原则：先确定读者情绪再设计故事；先大纲后正文；每章只加载写对本章必需的信息；主角拥有关键选择与收益结算权；终局底牌逐步释放。结构化任务只返回合法 JSON。禁止复刻具体作品、作者或角色，减少总结句、机械排比和无效注水。"#;
+static MODEL_REQUEST_SCHEDULE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
 #[derive(Debug)]
 pub(crate) enum ModelError {
@@ -23,7 +29,18 @@ impl fmt::Display for ModelError {
             Self::Configuration => write!(formatter, "模型配置不完整：已填写模型 ID，但缺少 API Key"),
             Self::Authentication(detail) => write!(formatter, "模型服务认证失败，请检查 API Key：{}", detail),
             Self::NotFound(detail) => write!(formatter, "模型或接口地址不存在，请检查 Base URL 和模型 ID：{}", detail),
-            Self::RateLimit(detail) => write!(formatter, "模型服务额度不足或请求过快，请稍后重试：{}", detail),
+            Self::RateLimit(detail) => {
+                let normalized = detail.to_ascii_lowercase();
+                if normalized.contains("quota")
+                    || normalized.contains("billing")
+                    || normalized.contains("余额")
+                    || normalized.contains("额度")
+                {
+                    write!(formatter, "模型账户额度已用尽，请检查服务商套餐、余额和账单。调用间隔不能解决账户额度不足：{}", detail)
+                } else {
+                    write!(formatter, "模型请求过快，请稍后重试；可在“模型档案”中增大调用间隔：{}", detail)
+                }
+            }
             Self::Timeout => write!(formatter, "模型请求超过 90 秒，请稍后重试"),
             Self::Unavailable(detail) => write!(formatter, "模型服务暂时不可用：{}", detail),
             Self::InvalidResponse(detail) => write!(formatter, "模型返回格式错误：{}", detail),
@@ -42,12 +59,39 @@ fn provider_detail(raw: &str) -> String {
     detail.chars().take(240).collect()
 }
 
+fn reserve_model_request(settings: &StoredModelSettings) -> Duration {
+    let interval_ms = settings.request_interval_ms.clamp(0, 300_000) as u64;
+    if interval_ms == 0 {
+        return Duration::ZERO;
+    }
+    let key = if settings.profile_id.trim().is_empty() {
+        format!("{}\n{}", settings.base_url.trim(), settings.model.trim())
+    } else {
+        settings.profile_id.clone()
+    };
+    let interval = Duration::from_millis(interval_ms);
+    let now = Instant::now();
+    let schedule = MODEL_REQUEST_SCHEDULE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut schedule = schedule.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let reserved_at = schedule
+        .get(&key)
+        .and_then(|previous| previous.checked_add(interval))
+        .filter(|candidate| *candidate > now)
+        .unwrap_or(now);
+    schedule.insert(key, reserved_at);
+    reserved_at.saturating_duration_since(now)
+}
+
 pub(crate) async fn request_json_with_skill(settings: &StoredModelSettings, skill_prompt: &str, prompt: String) -> Result<Option<(Value, String, i64)>, ModelError> {
     if settings.model.is_empty() {
         return Ok(None);
     }
     if settings.api_key.is_empty() {
         return Err(ModelError::Configuration);
+    }
+    let delay = reserve_model_request(settings);
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
     }
     let endpoint = format!("{}/chat/completions", settings.base_url.trim_end_matches('/'));
     let client = Client::builder().timeout(Duration::from_secs(90)).build()
@@ -588,9 +632,11 @@ mod tests {
 
     fn configured_settings(base_url: String) -> StoredModelSettings {
         StoredModelSettings {
+            profile_id: format!("test-{}", base_url),
             base_url,
             model: "test-model".into(),
             provider_name: "测试服务".into(),
+            request_interval_ms: 0,
             api_key: "secret".into(),
         }
     }
@@ -635,6 +681,26 @@ mod tests {
             "test".into(),
         ));
         assert!(matches!(result, Err(ModelError::RateLimit(detail)) if detail == "quota exhausted"));
+    }
+
+    #[test]
+    fn model_requests_reserve_the_configured_interval() {
+        let settings = StoredModelSettings {
+            profile_id: "interval-test-profile".into(),
+            request_interval_ms: 50,
+            ..Default::default()
+        };
+        assert_eq!(reserve_model_request(&settings), Duration::ZERO);
+        assert!(reserve_model_request(&settings) >= Duration::from_millis(40));
+    }
+
+    #[test]
+    fn quota_error_explains_that_interval_cannot_restore_balance() {
+        let message = ModelError::RateLimit(
+            "You exceeded your current quota, please check your plan and billing details.".into(),
+        ).to_string();
+        assert!(message.contains("调用间隔不能解决"));
+        assert!(message.contains("账单"));
     }
 
     #[test]

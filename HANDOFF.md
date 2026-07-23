@@ -257,6 +257,7 @@ stateDiagram-v2
 - 服务商名称。
 - API Key。
 - 是否默认。
+- 调用间隔，单位毫秒，界面按秒编辑；范围 `0..=300000`，`0` 表示不限制。
 
 API Key 存储位置：
 
@@ -279,6 +280,16 @@ API Key 存储位置：
 - temperature：0.82。
 - 认证：Bearer Token。
 - HTTP 401/403、404、429、超时和无效 JSON 分别转换为可读错误。
+- 所有写作、章节重分析与扫榜报告请求统一经过 `engine.rs` 的档案级节流器。
+- 节流器按 `profile_id` 维护下一次可调用时间；旧设置没有档案 ID 时使用 Base URL 与模型 ID 作为键。
+- 并发请求会先预约调用时隙再异步等待，因此同一档案的请求不会同时冲向服务商。
+
+新建档案的界面默认调用间隔为 3 秒；从旧版本迁移的档案默认保持 0 秒，以避免升级后擅自改变既有行为。间隔只在当前进程内调度，应用重启后重新计时。
+
+HTTP 429 错误会进一步区分：
+
+- 错误详情包含 `quota`、`billing`、`余额` 或 `额度`：提示账户额度耗尽，明确说明调用间隔无法恢复余额。
+- 其他 429：提示请求过快，并引导用户增大模型档案中的调用间隔。
 
 ## 9. Skill 系统
 
@@ -472,7 +483,7 @@ browser-profile\           扫榜专用 Chrome 用户目录
 | 扫榜 | `scan_jobs`、`scan_entries`、`scan_reports`、`project_research_links` |
 | 删除 | `trash_items` |
 
-数据库使用 `PRAGMA journal_mode=WAL`，当前 `PRAGMA user_version=2`。虽然启用了 `foreign_keys`，现有建表语句多数没有声明外键约束，关联一致性主要由 Rust 事务维护。
+数据库使用 `PRAGMA journal_mode=WAL`，当前 `PRAGMA user_version=3`。v3 为 `model_profiles` 新增 `request_interval_ms INTEGER NOT NULL DEFAULT 0`。虽然启用了 `foreign_keys`，现有建表语句多数没有声明外键约束，关联一致性主要由 Rust 事务维护。
 
 ## 14. Tauri 命令接口
 
@@ -538,6 +549,7 @@ browser-profile\           扫榜专用 Chrome 用户目录
 | Skill 版本管理 | 已完成 | 草稿、发布、激活、停用、删除 |
 | 上游更新 | 已完成 | 13/13 实测导入草稿 |
 | 多模型档案 | 已完成 | Skill 级绑定、凭据隔离 |
+| 模型调用间隔 | 已完成 | 档案级 0～300 秒、全 AI 请求统一节流 |
 | 五平台扫榜入口 | 已完成 | 五个平台均可选择和启动 |
 | 起点真实扫榜 | 已验证 | 实测月票榜采集 20 条并生成报告 |
 | 其他四平台真实页面回归 | 待补 | URL 和通用提取器已实现，尚未逐平台稳定性验证 |
@@ -547,7 +559,7 @@ browser-profile\           扫榜专用 Chrome 用户目录
 最近验证记录：
 
 - `npm.cmd run typecheck`：通过。
-- `cargo test --manifest-path src-tauri/Cargo.toml`：5/5 通过。
+- `cargo test --manifest-path src-tauri/Cargo.toml`：7/7 通过。
 - `npm.cmd run build`：通过。
 - Release EXE 与 NSIS 安装包：生成成功。
 - 正式版桌面程序：已实机启动和检查。

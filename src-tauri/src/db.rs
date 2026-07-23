@@ -90,9 +90,9 @@ pub fn initialize(database_path: PathBuf, settings_path: PathBuf) -> Result<AppS
 
 fn apply_migrations(connection: &mut Connection) -> Result<(), String> {
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0)).map_err(|error| error.to_string())?;
-    if version >= 2 { return Ok(()); }
-    let transaction = connection.transaction().map_err(|error| error.to_string())?;
-    transaction.execute_batch(
+    if version < 2 {
+        let transaction = connection.transaction().map_err(|error| error.to_string())?;
+        transaction.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS project_extensions (
           project_id TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'long',
@@ -168,8 +168,20 @@ fn apply_migrations(connection: &mut Connection) -> Result<(), String> {
           SELECT id, 'current' FROM chapters;
         PRAGMA user_version = 2;
         "#,
-    ).map_err(|error| error.to_string())?;
-    transaction.commit().map_err(|error| error.to_string())
+        ).map_err(|error| error.to_string())?;
+        transaction.commit().map_err(|error| error.to_string())?;
+    }
+    if version < 3 {
+        let transaction = connection.transaction().map_err(|error| error.to_string())?;
+        transaction.execute_batch(
+            r#"
+            ALTER TABLE model_profiles ADD COLUMN request_interval_ms INTEGER NOT NULL DEFAULT 0;
+            PRAGMA user_version = 3;
+            "#,
+        ).map_err(|error| error.to_string())?;
+        transaction.commit().map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 const UPSTREAM_COMMIT: &str = "b1e9ddb1c24dc62bda477daa606baf2967ec6922";
@@ -757,9 +769,9 @@ fn profile_has_key(profile_id: &str) -> bool {
 }
 
 pub fn list_model_profiles(connection: &Connection) -> Result<Vec<ModelProfile>, String> {
-    let mut statement = connection.prepare("SELECT id,name,base_url,model,provider_name,is_default,created_at,updated_at FROM model_profiles p WHERE NOT EXISTS (SELECT 1 FROM trash_items t WHERE t.entity_type='model_profile' AND t.entity_id=p.id) ORDER BY is_default DESC,name").map_err(|error| error.to_string())?;
-    let rows = statement.query_map([], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,String>(4)?,row.get::<_,i64>(5)?,row.get::<_,String>(6)?,row.get::<_,String>(7)?))).map_err(|error| error.to_string())?;
-    rows.map(|row| row.map(|value| ModelProfile { id: value.0.clone(), name: value.1, base_url: value.2, model: value.3, provider_name: value.4, has_api_key: profile_has_key(&value.0) || (value.0 == "model_default" && credential_entry().and_then(|entry| entry.get_password().map_err(|error| error.to_string())).is_ok()), is_default: value.5 != 0, created_at: value.6, updated_at: value.7 })).collect::<Result<Vec<_>,_>>().map_err(|error| error.to_string())
+    let mut statement = connection.prepare("SELECT id,name,base_url,model,provider_name,is_default,request_interval_ms,created_at,updated_at FROM model_profiles p WHERE NOT EXISTS (SELECT 1 FROM trash_items t WHERE t.entity_type='model_profile' AND t.entity_id=p.id) ORDER BY is_default DESC,name").map_err(|error| error.to_string())?;
+    let rows = statement.query_map([], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,String>(4)?,row.get::<_,i64>(5)?,row.get::<_,i64>(6)?,row.get::<_,String>(7)?,row.get::<_,String>(8)?))).map_err(|error| error.to_string())?;
+    rows.map(|row| row.map(|value| ModelProfile { id: value.0.clone(), name: value.1, base_url: value.2, model: value.3, provider_name: value.4, has_api_key: profile_has_key(&value.0) || (value.0 == "model_default" && credential_entry().and_then(|entry| entry.get_password().map_err(|error| error.to_string())).is_ok()), is_default: value.5 != 0, request_interval_ms: value.6, created_at: value.7, updated_at: value.8 })).collect::<Result<Vec<_>,_>>().map_err(|error| error.to_string())
 }
 
 pub fn save_model_profile(connection: &mut Connection, input: SaveModelProfileInput) -> Result<ModelProfile, String> {
@@ -769,8 +781,8 @@ pub fn save_model_profile(connection: &mut Connection, input: SaveModelProfileIn
     let transaction = connection.transaction().map_err(|error| error.to_string())?;
     if input.is_default { transaction.execute("UPDATE model_profiles SET is_default=0", []).map_err(|error| error.to_string())?; }
     transaction.execute(
-        "INSERT INTO model_profiles(id,name,base_url,model,provider_name,is_default,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,base_url=excluded.base_url,model=excluded.model,provider_name=excluded.provider_name,is_default=excluded.is_default,updated_at=excluded.updated_at",
-        params![id,input.name.trim(),if input.base_url.trim().is_empty(){"https://api.openai.com/v1"}else{input.base_url.trim().trim_end_matches('/')},input.model.trim(),input.provider_name.trim(),if input.is_default{1}else{0},timestamp,timestamp]
+        "INSERT INTO model_profiles(id,name,base_url,model,provider_name,is_default,request_interval_ms,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,base_url=excluded.base_url,model=excluded.model,provider_name=excluded.provider_name,is_default=excluded.is_default,request_interval_ms=excluded.request_interval_ms,updated_at=excluded.updated_at",
+        params![id,input.name.trim(),if input.base_url.trim().is_empty(){"https://api.openai.com/v1"}else{input.base_url.trim().trim_end_matches('/')},input.model.trim(),input.provider_name.trim(),if input.is_default{1}else{0},input.request_interval_ms.clamp(0,300_000),timestamp,timestamp]
     ).map_err(|error| error.to_string())?;
     transaction.execute("DELETE FROM trash_items WHERE entity_type='model_profile' AND entity_id=?", [id.as_str()]).map_err(|error| error.to_string())?;
     transaction.commit().map_err(|error| error.to_string())?;
@@ -780,18 +792,18 @@ pub fn save_model_profile(connection: &mut Connection, input: SaveModelProfileIn
 
 pub fn settings_for_profile(connection: &Connection, profile_id: Option<&str>, settings_path: &PathBuf) -> Result<StoredModelSettings, String> {
     let profile = if let Some(id) = profile_id {
-        connection.query_row("SELECT id,base_url,model,provider_name FROM model_profiles WHERE id=?", [id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?))).optional().map_err(|error| error.to_string())?
+        connection.query_row("SELECT id,base_url,model,provider_name,request_interval_ms FROM model_profiles WHERE id=?", [id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,i64>(4)?))).optional().map_err(|error| error.to_string())?
     } else {
-        connection.query_row("SELECT id,base_url,model,provider_name FROM model_profiles ORDER BY is_default DESC,created_at LIMIT 1", [], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?))).optional().map_err(|error| error.to_string())?
+        connection.query_row("SELECT id,base_url,model,provider_name,request_interval_ms FROM model_profiles ORDER BY is_default DESC,created_at LIMIT 1", [], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,i64>(4)?))).optional().map_err(|error| error.to_string())?
     };
-    let Some((id,base_url,model,provider_name)) = profile else { return read_settings(settings_path); };
+    let Some((id,base_url,model,provider_name,request_interval_ms)) = profile else { return read_settings(settings_path); };
     let api_key = match profile_credential_entry(&id)?.get_password() {
         Ok(value) => value,
         Err(KeyringError::NoEntry) if id == "model_default" => read_settings(settings_path)?.api_key,
         Err(KeyringError::NoEntry) => String::new(),
         Err(error) => return Err(format!("读取模型凭据失败：{}",error)),
     };
-    Ok(StoredModelSettings { base_url, model, provider_name, api_key })
+    Ok(StoredModelSettings { profile_id: id, base_url, model, provider_name, request_interval_ms, api_key })
 }
 
 pub fn settings_for_skill(connection: &Connection, slug: &str, settings_path: &PathBuf) -> Result<(StoredModelSettings, String, String), String> {
