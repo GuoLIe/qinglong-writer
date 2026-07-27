@@ -1,10 +1,10 @@
 import type {
   BrowserSessionStatus, ChapterRevision, CreateProjectInput, CreateScanJobInput, EngineInfo, ModelProfile,
-  ProjectBundle, SaveModelProfileInput, SaveSkillDraftInput, ScanBundle, ScanJob, SkillDefinition,
-  SkillUpdateResult, SkillVersion, StoryProject, TrashItem, UpdateChapterInput,
+  PremiseAssistInput, PremiseAssistResponse, ProjectBundle, SaveModelProfileInput, SaveSkillDraftInput, ScanBundle, ScanJob, SkillDefinition,
+  DeslopChapterInput, SkillUpdateResult, SkillVersion, StoryProject, TrashItem, UpdateChapterInput,
 } from "./types";
 
-export interface DesktopModelSettings { baseUrl: string; model: string; providerName: string; hasApiKey: boolean; apiKey?: string; requestIntervalMs: number; }
+export interface DesktopModelSettings { baseUrl: string; model: string; providerName: string; adapterMode: "openai" | "deepseek_web" | "zhipu_web"; hasApiKey: boolean; apiKey?: string; requestIntervalMs: number; }
 
 async function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   const { invoke: tauriInvoke } = await import("@tauri-apps/api/core");
@@ -15,12 +15,14 @@ export const api = {
   listProjects: () => invoke<{ projects: StoryProject[]; engine: EngineInfo }>("list_projects"),
   getProject: (projectId: string) => invoke<ProjectBundle>("get_project_bundle", { projectId }),
   createProject: (input: CreateProjectInput) => invoke<ProjectBundle>("create_project", { input }),
+  assistPremise: (input: PremiseAssistInput) => invoke<PremiseAssistResponse>("assist_premise", { input }),
   setProjectStatus: (projectId: string, status: string) => invoke<ProjectBundle>("update_project_status", { projectId, status }),
   generate: (projectId: string) => invoke<ProjectBundle>("generate_next_step", { projectId }),
   updateChapter: (chapterId: string, input: UpdateChapterInput) => invoke<ProjectBundle>("update_chapter", { chapterId, input }),
   chapterRevisions: (chapterId: string) => invoke<ChapterRevision[]>("list_chapter_revisions", { chapterId }),
   restoreChapterRevision: (chapterId: string, revisionId: string) => invoke<ProjectBundle>("restore_chapter_revision", { chapterId, revisionId }),
   reanalyzeChapter: (chapterId: string) => invoke<ProjectBundle>("reanalyze_chapter", { chapterId }),
+  deslopChapter: (input: DeslopChapterInput) => invoke<ProjectBundle>("deslop_chapter", { input }),
   remove: (entityType: string, entityId: string) => invoke<void>("delete_entity", { entityType, entityId }),
   trash: () => invoke<TrashItem[]>("list_trash"),
   restoreTrash: (trashId: string) => invoke<void>("restore_trash_item", { trashId }),

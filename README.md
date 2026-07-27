@@ -14,7 +14,7 @@ Skill 编排和版本管理。项目只保留 Tauri 桌面端，使用 React、R
   生成结构化条目与趋势报告，并可挂接到小说工程作为研究资料。
 - Skill 管理：内置管理上游项目的 13 个 Skill，可编辑草稿、发布版本、切换生效版本、停用、
   删除非内置版本，并手动从 GitHub 拉取上游内容做差异审核。
-- 多模型档案：每个 Skill 可绑定不同的 OpenAI-compatible 模型；可按档案设置 AI 调用间隔，API Key 保存在 Windows 凭据管理器。
+- 多模型档案：每个 Skill 可绑定不同的 OpenAI-compatible 模型；可按档案设置 AI 调用间隔，访问令牌保存在 Windows 凭据管理器。
 - 统一回收站：工程、章节、素材、记忆、审稿问题、运行记录、扫榜数据、模型和非内置 Skill
   版本均可删除后恢复；永久删除由用户明确执行。
 - 本地优先：工程、章节、版本、记忆、报告和运行日志存入本地 SQLite；支持 TXT 正文导出。
@@ -39,14 +39,33 @@ npm run dev
 
 ## 模型与 Skill 设置
 
-在“模型”页面建立一个或多个 OpenAI-compatible 模型档案，填写接口地址、模型 ID、
-显示名称、API Key 和调用间隔；在“Skills”页面为具体 Skill 选择模型档案。调用间隔范围为
+在“模型”页面建立一个或多个模型档案，普通档案填写 OpenAI-compatible 接口地址和模型 ID；
+也可以选择“DeepSeek 网页反代”，此时只填写 Bearer 令牌，系统会自动使用 DeepSeek 网页接口。
+在“Skills”页面为具体 Skill 选择模型档案。调用间隔范围为
 0～300 秒，0 表示不限制，新建档案默认 3 秒。该间隔对写作、章节重分析和扫榜报告等所有
 使用该档案的 AI 请求生效。未配置模型时，
 写作流程使用内置演示引擎。
 
-接口需要兼容 `POST /chat/completions`。非敏感配置和小说数据只保存在当前 Windows 用户的
-应用数据目录中，API Key 单独保存在 Windows 凭据管理器，不经过 Web 后端。
+普通接口需要兼容 `POST /chat/completions`，并使用 Bearer 令牌认证。DeepSeek 网页反代档案会自动
+填入 `https://chat.deepseek.com/api/v0` 和 `deepseek-web`，不需要手动填写 Base URL 或模型 ID。
+
+网页 Bearer 令牌必须来自用户本人有权使用的 DeepSeek 网页账号；网页端的额度、登录状态和服务规则
+仍然有效。非敏感配置和小说数据只保存在当前 Windows 用户的应用数据目录中，访问令牌单独保存在
+Windows 凭据管理器，不经过 Web 后端。
+
+### DeepSeek 网页反代
+
+桌面端“模型档案”直接提供 DeepSeek 网页适配器。它在本地把模型请求转换成 DeepSeek 网页会话、
+PoW 和 SSE 协议，再将最终文本交给现有 JSON 解析流程，不需要单独启动端口或配置网页选择器。
+
+使用步骤：
+
+1. 在“模型档案”中选择“DeepSeek 网页反代（Bearer）”。
+2. 粘贴本人 DeepSeek 网页账号的 Bearer 令牌并保存。
+3. 将档案设为默认模型，或绑定到需要使用的 Skill。
+
+适配器不会读取日常浏览器 Cookie，也不会绕过验证码、风控、订阅、速率限制或额度；如果上游返回
+网页安全校验，需要稍后重试或改用官方 API。
 
 调用间隔可以降低请求过快导致的 HTTP 429 概率，但不能恢复已经耗尽的模型账户额度。
 出现 `exceeded your current quota` 或 `billing details` 时，需要检查模型服务商的套餐、余额和账单。

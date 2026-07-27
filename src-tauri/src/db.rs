@@ -181,6 +181,16 @@ fn apply_migrations(connection: &mut Connection) -> Result<(), String> {
         ).map_err(|error| error.to_string())?;
         transaction.commit().map_err(|error| error.to_string())?;
     }
+    if version < 5 {
+        let transaction = connection.transaction().map_err(|error| error.to_string())?;
+        transaction.execute_batch(
+            r#"
+            ALTER TABLE model_profiles ADD COLUMN adapter_mode TEXT NOT NULL DEFAULT 'openai';
+            PRAGMA user_version = 5;
+            "#,
+        ).map_err(|error| error.to_string())?;
+        transaction.commit().map_err(|error| error.to_string())?;
+    }
     Ok(())
 }
 
@@ -237,8 +247,8 @@ fn migrate_default_model_profile(connection: &Connection, settings_path: &PathBu
     let settings = read_settings(settings_path)?;
     let timestamp = now();
     connection.execute(
-        "INSERT INTO model_profiles(id,name,base_url,model,provider_name,is_default,created_at,updated_at) VALUES('model_default','默认模型',?,?,?,1,?,?)",
-        params![settings.base_url, settings.model, settings.provider_name, timestamp, timestamp],
+        "INSERT INTO model_profiles(id,name,base_url,model,provider_name,is_default,created_at,updated_at,adapter_mode) VALUES('model_default','默认模型',?,?,?,1,?,?,?)",
+        params![settings.base_url, settings.model, settings.provider_name, timestamp, timestamp, settings.adapter_mode],
     ).map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -337,6 +347,16 @@ fn credential_entry() -> Result<Entry, String> {
         .map_err(|error| format!("无法访问系统凭据库：{}", error))
 }
 
+pub fn normalize_bearer_token(value: &str) -> String {
+    let trimmed = value.trim();
+    trimmed
+        .strip_prefix("Bearer ")
+        .or_else(|| trimmed.strip_prefix("bearer "))
+        .unwrap_or(trimmed)
+        .trim()
+        .to_string()
+}
+
 pub fn read_settings(path: &PathBuf) -> Result<StoredModelSettings, String> {
     let mut settings = match fs::read_to_string(path) {
         Ok(content) => serde_json::from_str(&content)
@@ -348,7 +368,8 @@ pub fn read_settings(path: &PathBuf) -> Result<StoredModelSettings, String> {
         Err(error) => return Err(format!("无法读取模型设置：{}", error)),
     };
 
-    let legacy_api_key = settings.api_key.clone();
+    let legacy_api_key = normalize_bearer_token(&settings.api_key);
+    settings.api_key = legacy_api_key.clone();
     match credential_entry()?.get_password() {
         Ok(api_key) => settings.api_key = api_key,
         Err(KeyringError::NoEntry) if !legacy_api_key.is_empty() => {
@@ -372,15 +393,17 @@ fn write_settings_file(path: &PathBuf, settings: &StoredModelSettings) -> Result
 }
 
 pub fn write_settings(path: &PathBuf, settings: &StoredModelSettings) -> Result<(), String> {
-    if !settings.api_key.is_empty() {
-        credential_entry()?.set_password(&settings.api_key)
+    let mut sanitized = settings.clone();
+    sanitized.api_key = normalize_bearer_token(&sanitized.api_key);
+    if !sanitized.api_key.is_empty() {
+        credential_entry()?.set_password(&sanitized.api_key)
             .map_err(|error| format!("保存 API Key 到系统凭据库失败：{}", error))?;
     }
-    write_settings_file(path, settings)
+    write_settings_file(path, &sanitized)
 }
 
 pub fn engine_info(settings: &StoredModelSettings) -> EngineInfo {
-    let connected = !settings.api_key.is_empty() && !settings.model.is_empty();
+    let connected = !settings.model.is_empty() && !settings.api_key.is_empty();
     EngineInfo {
         mode: if connected { "connected" } else { "demo" }.to_string(),
         provider: if connected {
@@ -594,6 +617,10 @@ fn snapshot_chapter(connection: &Connection, chapter: &Chapter, source: &str) ->
 }
 
 pub fn update_chapter(connection: &mut Connection, chapter_id: &str, input: UpdateChapterInput) -> Result<String, String> {
+    update_chapter_with_source(connection, chapter_id, input, "manual_edit")
+}
+
+pub fn update_chapter_with_source(connection: &mut Connection, chapter_id: &str, input: UpdateChapterInput, source: &str) -> Result<String, String> {
     if input.title.trim().is_empty() { return Err("章节标题不能为空".into()); }
     let transaction = connection.transaction().map_err(|error| error.to_string())?;
     let current = chapter_from_id(&transaction, chapter_id)?;
@@ -604,7 +631,7 @@ pub fn update_chapter(connection: &mut Connection, chapter_id: &str, input: Upda
         params![input.title.trim(), input.outline.trim(), input.content, input.summary, word_count, now(), chapter_id],
     ).map_err(|error| error.to_string())?;
     let saved = chapter_from_id(&transaction, chapter_id)?;
-    snapshot_chapter(&transaction, &saved, "manual_edit")?;
+    snapshot_chapter(&transaction, &saved, source)?;
     transaction.execute(
         "INSERT INTO chapter_analysis(chapter_id,analysis_status) VALUES(?,?) ON CONFLICT(chapter_id) DO UPDATE SET analysis_status=excluded.analysis_status",
         params![chapter_id, if content_changed { "stale" } else { current.analysis_status.as_str() }],
@@ -769,41 +796,93 @@ fn profile_has_key(profile_id: &str) -> bool {
 }
 
 pub fn list_model_profiles(connection: &Connection) -> Result<Vec<ModelProfile>, String> {
-    let mut statement = connection.prepare("SELECT id,name,base_url,model,provider_name,is_default,request_interval_ms,created_at,updated_at FROM model_profiles p WHERE NOT EXISTS (SELECT 1 FROM trash_items t WHERE t.entity_type='model_profile' AND t.entity_id=p.id) ORDER BY is_default DESC,name").map_err(|error| error.to_string())?;
-    let rows = statement.query_map([], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,String>(4)?,row.get::<_,i64>(5)?,row.get::<_,i64>(6)?,row.get::<_,String>(7)?,row.get::<_,String>(8)?))).map_err(|error| error.to_string())?;
-    rows.map(|row| row.map(|value| ModelProfile { id: value.0.clone(), name: value.1, base_url: value.2, model: value.3, provider_name: value.4, has_api_key: profile_has_key(&value.0) || (value.0 == "model_default" && credential_entry().and_then(|entry| entry.get_password().map_err(|error| error.to_string())).is_ok()), is_default: value.5 != 0, request_interval_ms: value.6, created_at: value.7, updated_at: value.8 })).collect::<Result<Vec<_>,_>>().map_err(|error| error.to_string())
+    let mut statement = connection.prepare("SELECT id,name,base_url,model,provider_name,adapter_mode,is_default,request_interval_ms,created_at,updated_at FROM model_profiles p WHERE NOT EXISTS (SELECT 1 FROM trash_items t WHERE t.entity_type='model_profile' AND t.entity_id=p.id) ORDER BY is_default DESC,name").map_err(|error| error.to_string())?;
+    let rows = statement.query_map([], |row| Ok((
+        row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+        row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?,
+        row.get::<_, i64>(6)?, row.get::<_, i64>(7)?, row.get::<_, String>(8)?,
+        row.get::<_, String>(9)?,
+    ))).map_err(|error| error.to_string())?;
+    rows.map(|row| row.map(|value| {
+        let has_api_key = profile_has_key(&value.0) || (value.0 == "model_default" && credential_entry()
+            .and_then(|entry| entry.get_password().map_err(|error| error.to_string()))
+            .map(|value| !value.is_empty())
+            .unwrap_or(false));
+        ModelProfile {
+            id: value.0.clone(), name: value.1, base_url: value.2, model: value.3,
+            provider_name: value.4, adapter_mode: value.5, has_api_key,
+            is_default: value.6 != 0, request_interval_ms: value.7, created_at: value.8, updated_at: value.9,
+        }
+    })).collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
 }
 
 pub fn save_model_profile(connection: &mut Connection, input: SaveModelProfileInput) -> Result<ModelProfile, String> {
     if input.name.trim().is_empty() { return Err("模型档案名称不能为空".into()); }
     let id = input.id.unwrap_or_else(|| new_id("model"));
+    let adapter_mode = if input.adapter_mode.trim().eq_ignore_ascii_case("deepseek_web") {
+        "deepseek_web"
+    } else if input.adapter_mode.trim().eq_ignore_ascii_case("zhipu_web") {
+        "zhipu_web"
+    } else {
+        "openai"
+    };
+    let is_deepseek_web = adapter_mode == "deepseek_web";
+    let is_zhipu_web = adapter_mode == "zhipu_web";
+    let base_url = if is_deepseek_web {
+        "https://chat.deepseek.com/api/v0".to_string()
+    } else if is_zhipu_web {
+        "https://chatglm.cn/chatglm/backend-api".to_string()
+    } else if input.base_url.trim().is_empty() {
+        "https://api.openai.com/v1".to_string()
+    } else {
+        input.base_url.trim().trim_end_matches('/').to_string()
+    };
+    let model = if is_deepseek_web && input.model.trim().is_empty() {
+        "deepseek-web".to_string()
+    } else if is_zhipu_web && input.model.trim().is_empty() {
+        "chatglm".to_string()
+    } else {
+        input.model.trim().to_string()
+    };
+    let provider_name = if is_deepseek_web && input.provider_name.trim().is_empty() {
+        "DeepSeek 网页反代".to_string()
+    } else if is_zhipu_web && input.provider_name.trim().is_empty() {
+        "智谱清言网页反代".to_string()
+    } else {
+        input.provider_name.trim().to_string()
+    };
     let timestamp = now();
     let transaction = connection.transaction().map_err(|error| error.to_string())?;
     if input.is_default { transaction.execute("UPDATE model_profiles SET is_default=0", []).map_err(|error| error.to_string())?; }
     transaction.execute(
-        "INSERT INTO model_profiles(id,name,base_url,model,provider_name,is_default,request_interval_ms,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,base_url=excluded.base_url,model=excluded.model,provider_name=excluded.provider_name,is_default=excluded.is_default,request_interval_ms=excluded.request_interval_ms,updated_at=excluded.updated_at",
-        params![id,input.name.trim(),if input.base_url.trim().is_empty(){"https://api.openai.com/v1"}else{input.base_url.trim().trim_end_matches('/')},input.model.trim(),input.provider_name.trim(),if input.is_default{1}else{0},input.request_interval_ms.clamp(0,300_000),timestamp,timestamp]
+        "INSERT INTO model_profiles(id,name,base_url,model,provider_name,adapter_mode,is_default,request_interval_ms,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,base_url=excluded.base_url,model=excluded.model,provider_name=excluded.provider_name,adapter_mode=excluded.adapter_mode,is_default=excluded.is_default,request_interval_ms=excluded.request_interval_ms,updated_at=excluded.updated_at",
+        params![id,input.name.trim(),base_url,model,provider_name,adapter_mode,if input.is_default{1}else{0},input.request_interval_ms.clamp(0,300_000),timestamp,timestamp]
     ).map_err(|error| error.to_string())?;
     transaction.execute("DELETE FROM trash_items WHERE entity_type='model_profile' AND entity_id=?", [id.as_str()]).map_err(|error| error.to_string())?;
     transaction.commit().map_err(|error| error.to_string())?;
-    if let Some(api_key) = input.api_key.filter(|value| !value.trim().is_empty()) { profile_credential_entry(&id)?.set_password(api_key.trim()).map_err(|error| format!("保存 API Key 失败：{}",error))?; }
+    if let Some(api_key) = input.api_key.filter(|value| !value.trim().is_empty()) {
+        let api_key = normalize_bearer_token(&api_key);
+        profile_credential_entry(&id)?.set_password(api_key.trim()).map_err(|error| format!("保存 API Key 失败：{}",error))?;
+    }
     list_model_profiles(connection)?.into_iter().find(|profile| profile.id == id).ok_or_else(|| "模型档案保存失败".to_string())
 }
 
 pub fn settings_for_profile(connection: &Connection, profile_id: Option<&str>, settings_path: &PathBuf) -> Result<StoredModelSettings, String> {
     let profile = if let Some(id) = profile_id {
-        connection.query_row("SELECT id,base_url,model,provider_name,request_interval_ms FROM model_profiles WHERE id=?", [id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,i64>(4)?))).optional().map_err(|error| error.to_string())?
+        connection.query_row("SELECT id,base_url,model,provider_name,adapter_mode,request_interval_ms FROM model_profiles WHERE id=?", [id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,String>(4)?,row.get::<_,i64>(5)?))).optional().map_err(|error| error.to_string())?
     } else {
-        connection.query_row("SELECT id,base_url,model,provider_name,request_interval_ms FROM model_profiles ORDER BY is_default DESC,created_at LIMIT 1", [], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,i64>(4)?))).optional().map_err(|error| error.to_string())?
+        connection.query_row("SELECT id,base_url,model,provider_name,adapter_mode,request_interval_ms FROM model_profiles ORDER BY is_default DESC,created_at LIMIT 1", [], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,String>(4)?,row.get::<_,i64>(5)?))).optional().map_err(|error| error.to_string())?
     };
-    let Some((id,base_url,model,provider_name,request_interval_ms)) = profile else { return read_settings(settings_path); };
-    let api_key = match profile_credential_entry(&id)?.get_password() {
-        Ok(value) => value,
-        Err(KeyringError::NoEntry) if id == "model_default" => read_settings(settings_path)?.api_key,
-        Err(KeyringError::NoEntry) => String::new(),
-        Err(error) => return Err(format!("读取模型凭据失败：{}",error)),
+    let Some((id,base_url,model,provider_name,adapter_mode,request_interval_ms)) = profile else { return read_settings(settings_path); };
+    let api_key = {
+        match profile_credential_entry(&id)?.get_password() {
+            Ok(value) => normalize_bearer_token(&value),
+            Err(KeyringError::NoEntry) if id == "model_default" => read_settings(settings_path)?.api_key,
+            Err(KeyringError::NoEntry) => String::new(),
+            Err(error) => return Err(format!("读取模型凭据失败：{}",error)),
+        }
     };
-    Ok(StoredModelSettings { profile_id: id, base_url, model, provider_name, request_interval_ms, api_key })
+    Ok(StoredModelSettings { profile_id: id, base_url, model, provider_name, adapter_mode, request_interval_ms, api_key })
 }
 
 pub fn settings_for_skill(connection: &Connection, slug: &str, settings_path: &PathBuf) -> Result<(StoredModelSettings, String, String), String> {

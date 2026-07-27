@@ -139,6 +139,36 @@ fn default_project_kind() -> String { "long".into() }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PremiseChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PremiseAssistInput {
+    pub kind: String,
+    pub title: String,
+    pub genre: String,
+    pub platform: String,
+    pub tone: String,
+    pub target_words: i64,
+    pub current_premise: String,
+    pub instruction: String,
+    #[serde(default)]
+    pub history: Vec<PremiseChatMessage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PremiseAssistResponse {
+    pub premise: String,
+    pub alternatives: Vec<String>,
+    pub reply: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CreateShortStoryInput {
     pub target_emotion: String,
     pub point_of_view: String,
@@ -167,6 +197,14 @@ pub struct UpdateChapterInput {
     pub outline: String,
     pub content: String,
     pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeslopChapterInput {
+    pub chapter_id: String,
+    #[serde(default)]
+    pub instruction: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,6 +242,7 @@ pub struct ModelProfile {
     pub base_url: String,
     pub model: String,
     pub provider_name: String,
+    pub adapter_mode: String,
     pub has_api_key: bool,
     pub is_default: bool,
     pub request_interval_ms: i64,
@@ -219,10 +258,16 @@ pub struct SaveModelProfileInput {
     pub base_url: String,
     pub model: String,
     pub provider_name: String,
+    #[serde(default = "default_adapter_mode")]
+    pub adapter_mode: String,
     pub api_key: Option<String>,
     pub is_default: bool,
     #[serde(default)]
     pub request_interval_ms: i64,
+}
+
+fn default_adapter_mode() -> String {
+    "openai".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -366,7 +411,7 @@ pub struct GeneratedAnalysis {
     pub tokens: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredModelSettings {
     #[serde(default, skip_serializing)]
@@ -374,10 +419,26 @@ pub struct StoredModelSettings {
     pub base_url: String,
     pub model: String,
     pub provider_name: String,
+    #[serde(default = "default_adapter_mode")]
+    pub adapter_mode: String,
     #[serde(default)]
     pub request_interval_ms: i64,
     #[serde(default, skip_serializing)]
     pub api_key: String,
+}
+
+impl Default for StoredModelSettings {
+    fn default() -> Self {
+        Self {
+            profile_id: String::new(),
+            base_url: String::new(),
+            model: String::new(),
+            provider_name: String::new(),
+            adapter_mode: default_adapter_mode(),
+            request_interval_ms: 0,
+            api_key: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -386,6 +447,8 @@ pub struct ModelSettings {
     pub base_url: String,
     pub model: String,
     pub provider_name: String,
+    #[serde(default = "default_adapter_mode")]
+    pub adapter_mode: String,
     pub has_api_key: bool,
     pub api_key: Option<String>,
     pub request_interval_ms: i64,
@@ -431,6 +494,7 @@ mod tests {
             base_url: "https://example.com/v1".into(),
             model: "example-model".into(),
             provider_name: "Example".into(),
+            adapter_mode: "openai".into(),
             request_interval_ms: 3_000,
             api_key: "must-not-appear".into(),
         };

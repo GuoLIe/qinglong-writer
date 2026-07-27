@@ -46,7 +46,7 @@
 
 ### 3.1 本地优先
 
-小说、章节、版本、记忆、审稿记录和扫榜报告存放在本机 SQLite。模型 API Key 不进入 SQLite，而是写入 Windows 凭据管理器。
+小说、章节、版本、记忆、审稿记录和扫榜报告存放在本机 SQLite。模型访问令牌不进入 SQLite，而是写入 Windows 凭据管理器；反代的上游密钥只由反代服务持有。
 
 ### 3.2 状态机驱动创作
 
@@ -249,17 +249,27 @@ stateDiagram-v2
 
 ## 8. 模型档案
 
-支持保存多个 OpenAI-compatible 模型档案：
+支持保存多个模型档案：
 
 - 显示名称。
-- Base URL。
-- 模型 ID。
-- 服务商名称。
-- API Key。
+- 连接方式：OpenAI 兼容接口，或 DeepSeek 网页反代。
+- Base URL、模型 ID、服务商名称（DeepSeek 网页反代会自动填充）。
+- Bearer 访问令牌。
 - 是否默认。
 - 调用间隔，单位毫秒，界面按秒编辑；范围 `0..=300000`，`0` 表示不限制。
 
-API Key 存储位置：
+### 8.1 DeepSeek 网页反代
+
+模型档案增加 `adapter_mode`：
+
+- `openai`：调用 `{base_url}/chat/completions`，使用 Bearer 令牌。
+- `deepseek_web`：自动固定 `https://chat.deepseek.com/api/v0` 和 `deepseek-web`，
+  由 `deepseek_web.rs` 创建网页会话、申请 PoW、调用 SSE completion，再转换为内部 JSON。
+
+用户只需要填写本人有权使用的 DeepSeek 网页 Bearer 令牌。适配器不会读取日常浏览器 Cookie，
+也不会绕过验证码、Cloudflare、风控、订阅、速率限制或额度。
+
+Bearer 访问令牌存储位置：
 
 - 服务名：`com.qinglong.storyassistant`。
 - 旧默认凭据账户：`llm-api-key`。
@@ -271,14 +281,16 @@ API Key 存储位置：
 2. 默认模型档案。
 3. 兼容旧版本的 `model-settings.json`。
 
-模型 ID 为空时进入演示引擎；模型 ID 已填写但 API Key 为空时明确报配置错误，不会静默使用演示内容。
+模型 ID 为空时进入演示引擎；模型档案已填写但 Bearer 令牌为空时明确报配置错误，不会静默使用演示内容。
 
 模型请求参数：
 
-- 接口：`{base_url}/chat/completions`。
-- 超时：90 秒。
-- temperature：0.82。
-- 认证：Bearer Token。
+- OpenAI 模式接口：`{base_url}/chat/completions`。
+- DeepSeek 网页模式：`chat.deepseek.com/api/v0/chat_session/create`、
+  `chat/create_pow_challenge` 和 `chat/completion`。
+- OpenAI 模式超时：90 秒；网页模式超时：180 秒。
+- OpenAI 模式 temperature：0.82；网页模式关闭 search，按模型名判断 thinking。
+- 认证：始终使用 Bearer Token。
 - HTTP 401/403、404、429、超时和无效 JSON 分别转换为可读错误。
 - 所有写作、章节重分析与扫榜报告请求统一经过 `engine.rs` 的档案级节流器。
 - 节流器按 `profile_id` 维护下一次可调用时间；旧设置没有档案 ID 时使用 Base URL 与模型 ID 作为键。
@@ -492,7 +504,7 @@ browser-profile\           扫榜专用 Chrome 用户目录
 | 扫榜 | `scan_jobs`、`scan_entries`、`scan_reports`、`project_research_links` |
 | 删除 | `trash_items` |
 
-数据库使用 `PRAGMA journal_mode=WAL`，当前 `PRAGMA user_version=3`。v3 为 `model_profiles` 新增 `request_interval_ms INTEGER NOT NULL DEFAULT 0`。虽然启用了 `foreign_keys`，现有建表语句多数没有声明外键约束，关联一致性主要由 Rust 事务维护。
+数据库使用 `PRAGMA journal_mode=WAL`，当前 `PRAGMA user_version=5`。v3 为 `model_profiles` 新增 `request_interval_ms INTEGER NOT NULL DEFAULT 0`，v5 新增 `adapter_mode TEXT NOT NULL DEFAULT 'openai'`。虽然启用了 `foreign_keys`，现有建表语句多数没有声明外键约束，关联一致性主要由 Rust 事务维护。
 
 ## 14. Tauri 命令接口
 
@@ -742,3 +754,15 @@ README 用于快速开始；本文档用于开发和维护交接。第三方许�
 - 非番茄平台和普通文本保持原样；
 - 单元测试覆盖中文、英文缩写、数字及普通文本不变；
 - 若番茄更换字体文件或私有区分配，需重新生成 `FANQIE_FONT_MAP_DATA` 并更新测试样例。
+
+## 23. 新建项目的一句话创意 AI 助手
+
+长篇与短篇的新建项目窗口都已接入 AI 创意助手，入口位于“一句话创意”输入框下方：
+
+- “AI 自动生成”会把当前书名、题材、目标平台、目标字数和创作基调发送给默认模型档案，生成推荐创意与最多 5 条候选；
+- 候选创意可以点击回填，回填后仍可在文本框中手动修改；
+- 对话框支持继续输入自然语言要求，例如修改主角身份、强化冲突、增加悬疑或保留某个设定，AI 返回后自动更新创意；
+- 当前窗口保留最近 12 条对话消息，关闭新建窗口后清空，不写入项目数据库；
+- 调用统一经过 `engine::request_json_with_skill`，复用模型认证、错误分类、90 秒超时和模型档案中的调用间隔；
+- 后端命令为 `assist_premise`，跨端数据结构为 `PremiseAssistInput`、`PremiseChatMessage` 和 `PremiseAssistResponse`；
+- 模型必须返回 JSON；后端兼容 `premise/oneSentence/idea/concept` 和 `alternatives/candidates/ideas` 等常见字段，并对空内容、过短内容及候选重复做校验。

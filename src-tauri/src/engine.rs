@@ -1,4 +1,4 @@
-use crate::{db, models::*};
+use crate::{db, deepseek_web, models::*, zhipu_web};
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::{
@@ -26,8 +26,8 @@ pub(crate) enum ModelError {
 impl fmt::Display for ModelError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Configuration => write!(formatter, "模型配置不完整：已填写模型 ID，但缺少 API Key"),
-            Self::Authentication(detail) => write!(formatter, "模型服务认证失败，请检查 API Key：{}", detail),
+            Self::Configuration => write!(formatter, "模型配置不完整：已填写模型 ID，但缺少 Bearer 令牌"),
+            Self::Authentication(detail) => write!(formatter, "模型服务认证失败，请检查访问令牌或反代权限：{}", detail),
             Self::NotFound(detail) => write!(formatter, "模型或接口地址不存在，请检查 Base URL 和模型 ID：{}", detail),
             Self::RateLimit(detail) => {
                 let normalized = detail.to_ascii_lowercase();
@@ -82,6 +82,178 @@ fn reserve_model_request(settings: &StoredModelSettings) -> Duration {
     reserved_at.saturating_duration_since(now)
 }
 
+fn remove_reasoning_sections(raw: &str) -> String {
+    let mut cleaned = raw.to_string();
+    for (open, close) in [
+        ("<think>", "</think>"),
+        ("<analysis>", "</analysis>"),
+        ("<reasoning>", "</reasoning>"),
+    ] {
+        loop {
+            let lower = cleaned.to_ascii_lowercase();
+            let Some(start) = lower.find(open) else { break };
+            let content_start = start + open.len();
+            let end = lower[content_start..]
+                .find(close)
+                .map(|offset| content_start + offset + close.len())
+                .unwrap_or(cleaned.len());
+            cleaned.replace_range(start..end, "");
+        }
+    }
+    cleaned
+}
+
+fn json_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut stack = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, byte) in bytes.iter().enumerate().skip(start) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if *byte == b'\\' {
+                escaped = true;
+            } else if *byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match *byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => stack.push(*byte),
+            b'}' => {
+                if stack.pop() != Some(b'{') {
+                    return None;
+                }
+            }
+            b']' => {
+                if stack.pop() != Some(b'[') {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        if stack.is_empty() {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn normalize_json_punctuation(raw: &str) -> String {
+    raw.chars().map(|character| match character {
+        '｛' => '{',
+        '｝' => '}',
+        '［' => '[',
+        '］' => ']',
+        '：' => ':',
+        '，' => ',',
+        '“' | '”' => '"',
+        _ => character,
+    }).collect()
+}
+
+fn remove_trailing_commas(raw: &str) -> String {
+    let mut output = String::with_capacity(raw.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let chars = raw.chars().collect::<Vec<_>>();
+    let mut index = 0;
+    while index < chars.len() {
+        let character = chars[index];
+        if in_string {
+            output.push(character);
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if character == '"' {
+            in_string = true;
+            output.push(character);
+            index += 1;
+            continue;
+        }
+        if character == ',' {
+            let mut next = index + 1;
+            while next < chars.len() && chars[next].is_whitespace() {
+                next += 1;
+            }
+            if next < chars.len() && matches!(chars[next], '}' | ']') {
+                index += 1;
+                continue;
+            }
+        }
+        output.push(character);
+        index += 1;
+    }
+    output
+}
+
+fn parse_json_candidate(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim_matches(|character: char| character.is_whitespace() || character == '\u{feff}');
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return Some(value);
+    }
+    let comma_repaired = remove_trailing_commas(trimmed);
+    if let Ok(value) = serde_json::from_str::<Value>(&comma_repaired) {
+        return Some(value);
+    }
+    for (start, byte) in trimmed.as_bytes().iter().enumerate() {
+        if !matches!(*byte, b'{' | b'[') {
+            continue;
+        }
+        let Some(end) = json_end(trimmed, start) else { continue };
+        if let Ok(value) = serde_json::from_str::<Value>(&trimmed[start..=end]) {
+            return Some(value);
+        }
+        let candidate = remove_trailing_commas(&trimmed[start..=end]);
+        if let Ok(value) = serde_json::from_str::<Value>(&candidate) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn parse_model_json(raw: &str) -> Option<Value> {
+    let cleaned = remove_reasoning_sections(raw);
+
+    // Parse the provider's original text first. The markdown field commonly
+    // contains Chinese curly quotes such as “被创造者”; normalizing those
+    // quotes before parsing would turn them into unescaped JSON delimiters.
+    if let Some(value) = parse_json_candidate(&cleaned) {
+        return Some(value);
+    }
+
+    // Some models use full-width JSON punctuation. Only fall back to this
+    // repair after the original content has failed to parse.
+    let normalized = normalize_json_punctuation(&cleaned);
+    if normalized != cleaned {
+        if let Some(value) = parse_json_candidate(&normalized) {
+            return Some(value);
+        }
+    }
+
+    let trimmed = normalized.trim_matches(|character: char| character.is_whitespace() || character == '\u{feff}');
+    let repaired = trimmed
+        .replace("\\\"", "\"")
+        .replace("\\n", "\n")
+        .replace('｛', "{")
+        .replace('｝', "}")
+        .replace('［', "[")
+        .replace('］', "]");
+    if repaired != trimmed {
+        return parse_model_json(&repaired);
+    }
+    None
+}
+
 pub(crate) async fn request_json_with_skill(settings: &StoredModelSettings, skill_prompt: &str, prompt: String) -> Result<Option<(Value, String, i64)>, ModelError> {
     if settings.model.is_empty() {
         return Ok(None);
@@ -93,11 +265,53 @@ pub(crate) async fn request_json_with_skill(settings: &StoredModelSettings, skil
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
+    let system_prompt = format!("{}\n\n当前启用的 Skill 指令：\n{}", SYSTEM_PROMPT, skill_prompt);
+    if settings.adapter_mode.trim().eq_ignore_ascii_case("zhipu_web") {
+        let completion = zhipu_web::complete(
+            &settings.api_key,
+            &settings.model,
+            &format!("{system_prompt}\n\n用户任务：\n{prompt}"),
+        ).await.map_err(|error| match error {
+            zhipu_web::ZhipuWebError::Authentication(detail) => ModelError::Authentication(detail),
+            zhipu_web::ZhipuWebError::RateLimit(detail) => ModelError::RateLimit(detail),
+            zhipu_web::ZhipuWebError::Timeout => ModelError::Timeout,
+            zhipu_web::ZhipuWebError::InvalidResponse(detail) => ModelError::InvalidResponse(detail),
+            zhipu_web::ZhipuWebError::Unavailable(detail) => ModelError::Unavailable(detail),
+        })?;
+        let value = parse_model_json(completion.content.trim())
+            .ok_or_else(|| ModelError::InvalidResponse("智谱清言网页没有返回合法 JSON".into()))?;
+        let provider = if settings.provider_name.is_empty() {
+            "智谱清言网页反代".to_string()
+        } else {
+            settings.provider_name.clone()
+        };
+        return Ok(Some((value, provider, completion.prompt_tokens + completion.completion_tokens)));
+    }
+    if settings.adapter_mode.trim().eq_ignore_ascii_case("deepseek_web") {
+        let completion = deepseek_web::complete(
+            &settings.api_key,
+            &settings.model,
+            &format!("{system_prompt}\n\n用户任务：\n{prompt}"),
+        ).await.map_err(|error| match error {
+            deepseek_web::DeepSeekWebError::Authentication(detail) => ModelError::Authentication(detail),
+            deepseek_web::DeepSeekWebError::RateLimit(detail) => ModelError::RateLimit(detail),
+            deepseek_web::DeepSeekWebError::Timeout => ModelError::Timeout,
+            deepseek_web::DeepSeekWebError::InvalidResponse(detail) => ModelError::InvalidResponse(detail),
+            deepseek_web::DeepSeekWebError::Unavailable(detail) => ModelError::Unavailable(detail),
+        })?;
+        let value = parse_model_json(completion.content.trim()).ok_or_else(|| {
+            let log_hint = completion.response_log_path.as_deref()
+                .map(|path| format!("；原始响应日志：{path}"))
+                .unwrap_or_default();
+            ModelError::InvalidResponse(format!("DeepSeek 网页没有返回合法 JSON{log_hint}"))
+        })?;
+        let provider = if settings.provider_name.is_empty() { "DeepSeek 网页反代".to_string() } else { settings.provider_name.clone() };
+        return Ok(Some((value, provider, completion.prompt_tokens + completion.completion_tokens)));
+    }
     let endpoint = format!("{}/chat/completions", settings.base_url.trim_end_matches('/'));
     let client = Client::builder().timeout(Duration::from_secs(90)).build()
         .map_err(|error| ModelError::Unavailable(error.to_string()))?;
-    let response = client
-        .post(endpoint)
+    let response = client.post(endpoint)
         .bearer_auth(&settings.api_key)
         .json(&json!({
             "model": settings.model,
@@ -123,17 +337,101 @@ pub(crate) async fn request_json_with_skill(settings: &StoredModelSettings, skil
     let payload: Value = response.json().await
         .map_err(|_| ModelError::InvalidResponse("服务响应无法解析".into()))?;
     let raw = payload.pointer("/choices/0/message/content").and_then(Value::as_str)
-        .ok_or_else(|| ModelError::InvalidResponse("缺少 choices[0].message.content".into()))?.trim();
-    let without_prefix = raw.strip_prefix("```json").or_else(|| raw.strip_prefix("```")).unwrap_or(raw);
-    let cleaned = without_prefix.strip_suffix("```").unwrap_or(without_prefix).trim();
-    let value = serde_json::from_str::<Value>(cleaned).ok().or_else(|| {
-        let start = cleaned.find('{')?;
-        let end = cleaned.rfind('}')?;
-        serde_json::from_str(&cleaned[start..=end]).ok()
-    }).ok_or_else(|| ModelError::InvalidResponse("未返回合法 JSON".into()))?;
+        .ok_or_else(|| ModelError::InvalidResponse("缺少 choices[0].message.content".into()))?;
+    let value = parse_model_json(raw)
+        .ok_or_else(|| ModelError::InvalidResponse("未返回合法 JSON".into()))?;
     let tokens = payload.pointer("/usage/total_tokens").and_then(Value::as_i64).unwrap_or(0);
     let provider = if settings.provider_name.is_empty() { settings.model.clone() } else { settings.provider_name.clone() };
     Ok(Some((value, provider, tokens)))
+}
+
+fn premise_string(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+}
+
+fn normalize_premise_response(value: Value) -> Result<PremiseAssistResponse, String> {
+    let object = value.as_object().ok_or_else(|| "模型返回格式错误：顶层必须是 JSON 对象".to_string())?;
+    let premise = premise_string(&value, &["premise", "oneSentence", "idea", "concept"])
+        .ok_or_else(|| "模型返回格式错误：缺少 premise".to_string())?;
+    if premise.chars().count() < 12 {
+        return Err("模型返回格式错误：premise 至少需要 12 个字符".into());
+    }
+    let reply = premise_string(&value, &["reply", "message", "rationale", "explanation"])
+        .unwrap_or_else(|| "我根据当前设定整理了一版更聚焦的一句话创意，你可以继续告诉我想强化或修改的方向。".into());
+    let mut alternatives = Vec::new();
+    for key in ["alternatives", "candidates", "ideas"] {
+        if let Some(items) = object.get(key).and_then(Value::as_array) {
+            for item in items {
+                let text = item.as_str()
+                    .map(str::trim)
+                    .or_else(|| item.get("premise").and_then(Value::as_str).map(str::trim))
+                    .or_else(|| item.get("idea").and_then(Value::as_str).map(str::trim));
+                if let Some(text) = text.filter(|item| item.chars().count() >= 12) {
+                    if !alternatives.iter().any(|existing: &String| existing == text) {
+                        alternatives.push(text.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if !alternatives.iter().any(|item| item == &premise) {
+        alternatives.insert(0, premise.clone());
+    }
+    alternatives.truncate(5);
+    Ok(PremiseAssistResponse { premise, alternatives, reply })
+}
+
+pub async fn assist_premise(state: State<'_, db::AppState>, input: PremiseAssistInput) -> Result<PremiseAssistResponse, String> {
+    let (settings, kind_label) = {
+        let connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
+        let settings = db::settings_for_profile(&connection, None, &state.settings_path)?;
+        let kind_label = if input.kind == "short" { "短篇小说" } else { "长篇小说" };
+        (settings, kind_label)
+    };
+    if settings.model.trim().is_empty() {
+        return Err("请先在“模型档案”中配置默认模型，并填写 Bearer 令牌".into());
+    }
+    let instruction = if input.instruction.trim().is_empty() {
+        "请基于当前信息生成 3 个差异化的一句话创意候选，并把最推荐的一条放在 premise。".to_string()
+    } else {
+        input.instruction.trim().to_string()
+    };
+    let history = input.history.iter()
+        .filter(|message| ["user", "assistant"].contains(&message.role.as_str()) && !message.content.trim().is_empty())
+        .rev()
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|message| format!("{}：{}", if message.role == "user" { "用户" } else { "助手" }, message.content.trim().chars().take(600).collect::<String>()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let prompt = format!(
+        "你是小说策划编辑，正在协助创作一部{}。请把创意压缩成一句有画面、有冲突、有目标读者期待的中文创意，不要写成大纲或宣传口号。\n\
+项目资料：书名={}；题材={}；平台={}；目标字数={}；创作基调={}。\n\
+当前一句话创意：{}\n\
+最近对话：{}\n\
+本轮指令：{}\n\
+只返回合法 JSON，不要 Markdown 代码围栏。格式必须是：{{\"premise\":\"12-120 字的一句话创意\",\"alternatives\":[\"另外两条候选\"],\"reply\":\"用中文解释本轮调整重点\"}}。alternatives 至少给出 3 条不同方向；如果用户要求修改，就保留其明确要求，不能擅自改变题材和核心诉求。",
+        kind_label,
+        if input.title.trim().is_empty() { "未命名" } else { input.title.trim() },
+        if input.genre.trim().is_empty() { "未指定" } else { input.genre.trim() },
+        if input.platform.trim().is_empty() { "通用平台" } else { input.platform.trim() },
+        input.target_words.max(0),
+        if input.tone.trim().is_empty() { "自然、好读" } else { input.tone.trim() },
+        if input.current_premise.trim().is_empty() { "（尚未填写）" } else { input.current_premise.trim() },
+        if history.is_empty() { "（暂无）" } else { history.as_str() },
+        instruction,
+    );
+    let skill_prompt = "一句话创意助手：先抓住核心人物、欲望、阻力和不可逆事件；长篇要留下持续升级空间，短篇要突出单一情绪与核心反转。输出必须严格遵循 JSON 格式。";
+    let Some((value, _, _)) = request_json_with_skill(&settings, skill_prompt, prompt).await.map_err(|error| error.to_string())? else {
+        return Err("当前模型未启用，无法生成一句话创意；请先配置模型档案".into());
+    };
+    normalize_premise_response(value)
 }
 
 #[cfg(test)]
@@ -225,6 +523,31 @@ fn integer_value(value: &Value, keys: &[&str]) -> Option<i64> {
 fn summary_from_content(content: &str) -> String {
     let compact = content.split_whitespace().collect::<Vec<_>>().join("");
     compact.chars().take(160).collect()
+}
+
+fn normalize_deslop_response(value: Value) -> Result<(String, String), String> {
+    if !value.is_object() {
+        return Err("去 AI 返回格式错误：顶层必须是 JSON 对象".into());
+    }
+    let nested = value
+        .get("result")
+        .or_else(|| value.get("data"))
+        .filter(|item| item.is_object());
+    let content_keys = ["content", "body", "text", "rewrittenContent", "chapterContent"];
+    let content = non_empty_string(&value, &content_keys)
+        .or_else(|| nested.and_then(|payload| non_empty_string(payload, &content_keys)))
+        .ok_or_else(|| "去 AI 返回格式错误：缺少 content 正文".to_string())?;
+    if content.chars().count() < 20 {
+        return Err("去 AI 返回格式错误：重写后的正文过短".into());
+    }
+    let summary_keys = ["summary", "synopsis", "chapterSummary"];
+    let summary = non_empty_string(&value, &summary_keys)
+        .or_else(|| nested.and_then(|payload| non_empty_string(payload, &summary_keys)))
+        .unwrap_or_else(|| summary_from_content(&content));
+    if summary.is_empty() {
+        return Err("去 AI 返回格式错误：summary 为空".into());
+    }
+    Ok((content, summary))
 }
 
 fn normalize_generated_chapter(
@@ -349,6 +672,60 @@ fn fallback_short_outline(bundle: &ProjectBundle) -> String {
         lines.push(format!("\n## 第{}节：{}\n围绕“{}”推进一个不可逆动作，节尾增加新证据，不引入旁支主线。", section, beat, bundle.project.premise));
     }
     lines.join("\n")
+}
+
+pub async fn deslop_chapter(state: State<'_, db::AppState>, input: DeslopChapterInput) -> Result<ProjectBundle, String> {
+    let chapter_id = input.chapter_id.trim().to_string();
+    if chapter_id.is_empty() {
+        return Err("章节 ID 不能为空".into());
+    }
+    let (chapter, project_title, settings, skill_prompt) = {
+        let connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
+        let chapter = db::get_chapter(&connection, &chapter_id)?;
+        let project = db::get_project(&connection, &chapter.project_id)?;
+        let (settings, skill_prompt, _) = db::settings_for_skill(&connection, "story-deslop", &state.settings_path)?;
+            (chapter, project.title, settings, skill_prompt)
+    };
+    if chapter.content.trim().is_empty() {
+        return Err("章节正文为空，无法执行去 AI".into());
+    }
+    if settings.model.trim().is_empty() {
+        return Err("请先在 AI 配置中为当前激活的去 AI Skill 配置模型".into());
+    }
+    let chapter_payload = json!({
+        "projectTitle": project_title,
+        "chapterNo": chapter.chapter_no,
+        "title": chapter.title,
+        "outline": chapter.outline,
+        "summary": chapter.summary,
+        "content": chapter.content,
+        "instruction": input.instruction.trim(),
+    });
+    let prompt = format!(
+        "你是中文网文的资深文字编辑。请对下面章节做一次“去 AI”润色：只改写表达，不改变剧情事实、人物关系、时间顺序、叙事视角、章节结尾或整体篇幅。\
+降低模板化和机械感，增加具体动作与感官细节，调整句式节奏，让对白和段落衔接自然；避免空泛总结、重复段首，以及滥用“然而”“于是”“显然”“不得不”等连接词。\
+只返回 JSON，不要 Markdown 代码块：{{\"content\":\"改写后的完整正文\",\"summary\":\"一段简短摘要\",\"changes\":[\"改动说明\"]}}。\
+原始章节资料：{}",
+        serde_json::to_string(&chapter_payload).map_err(|error| error.to_string())?
+    );
+    let (value, _provider, _tokens) = request_json_with_skill(&settings, &skill_prompt, prompt)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "当前模型未启用，无法执行去 AI".to_string())?;
+    let (content, summary) = normalize_deslop_response(value)?;
+    let mut connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
+    let saved_project_id = db::update_chapter_with_source(
+        &mut connection,
+        &chapter.id,
+        UpdateChapterInput {
+            title: chapter.title,
+            outline: chapter.outline,
+            content,
+            summary,
+        },
+        "story-deslop",
+    )?;
+    db::get_bundle(&connection, &saved_project_id, db::engine_info(&settings))
 }
 
 pub async fn reanalyze_chapter(state: State<'_, db::AppState>, chapter_id: String) -> Result<ProjectBundle, String> {
@@ -636,9 +1013,49 @@ mod tests {
             base_url,
             model: "test-model".into(),
             provider_name: "测试服务".into(),
+            adapter_mode: "openai".into(),
             request_interval_ms: 0,
             api_key: "secret".into(),
         }
+    }
+
+    #[test]
+    fn model_json_parser_accepts_reasoning_and_markdown_wrappers() {
+        let raw = "<think>先分析字段，再输出结果：{\"draft\":true}</think>\n```JSON\n{\"content\":\"正文 {带花括号}\",\"summary\":\"摘要\"}\n```\n";
+        let value = parse_model_json(raw).expect("wrapped JSON should parse");
+        assert_eq!(value.get("summary").and_then(Value::as_str), Some("摘要"));
+        assert_eq!(value.get("content").and_then(Value::as_str), Some("正文 {带花括号}"));
+    }
+
+    #[test]
+    fn model_json_parser_preserves_curly_quotes_inside_markdown() {
+        let raw = "```json\n{\"markdown\":\"关于“被创造者”反抗“造物主”的故事，其中包含 { 花括号 }。\"}\n```";
+        let value = parse_model_json(raw).expect("curly quotes inside JSON strings should parse");
+        assert_eq!(
+            value.get("markdown").and_then(Value::as_str),
+            Some("关于“被创造者”反抗“造物主”的故事，其中包含 { 花括号 }。")
+        );
+    }
+
+    #[test]
+    fn model_json_parser_extracts_nested_json_from_explanation() {
+        let raw = "下面是结果：\n结果对象如下： {\"chapter\":{\"content\":\"正文\",\"meta\":{\"note\":\"含 } 字符\"}}}\n以上内容结束。";
+        let value = parse_model_json(raw).expect("nested JSON should parse");
+        assert_eq!(value.pointer("/chapter/content").and_then(Value::as_str), Some("正文"));
+    }
+
+    #[test]
+    fn model_json_parser_repairs_escaped_and_full_width_json() {
+        let raw = r#"｛\"content\":\"正文\",\"summary\":\"摘要\"｝"#;
+        let value = parse_model_json(raw).expect("escaped JSON should parse");
+        assert_eq!(value.get("content").and_then(Value::as_str), Some("正文"));
+    }
+
+    #[test]
+    fn model_json_parser_repairs_full_width_punctuation_and_trailing_commas() {
+        let raw = "```json\n｛\"content\"：\"正文\"，\"summary\"：\"摘要\"，｝\n```";
+        let value = parse_model_json(raw).expect("punctuation-repaired JSON should parse");
+        assert_eq!(value.get("summary").and_then(Value::as_str), Some("摘要"));
     }
 
     #[test]
@@ -671,6 +1088,43 @@ mod tests {
         assert_eq!(generated.title, "门后的人");
         assert_eq!(generated.facts.len(), 1);
         assert_eq!(generated.review.category, "基础校验");
+    }
+
+    #[test]
+    fn deslop_response_repairs_missing_summary() {
+        let content = "This is a sufficiently long chapter body used to verify that a missing summary is repaired automatically.";
+        let (normalized, summary) = normalize_deslop_response(json!({"content": content}))
+            .expect("repair missing deslop summary");
+        assert_eq!(normalized, content);
+        assert_eq!(summary, summary_from_content(content));
+    }
+
+    #[test]
+    fn deslop_response_requires_content() {
+        let error = normalize_deslop_response(json!({"summary": "only summary"}))
+            .expect_err("content should be required");
+        assert!(error.contains("content"));
+    }
+
+    #[test]
+    fn premise_response_accepts_candidate_objects_and_deduplicates() {
+        let response = normalize_premise_response(json!({
+            "premise": "失忆女记者在直播中发现每一条线索都指向十年前失踪的自己。",
+            "candidates": [
+                {"premise": "失忆女记者在直播中发现每一条线索都指向十年前失踪的自己。"},
+                {"idea": "落魄继承人被迫替仇人守住一座会吞噬秘密的旧宅。"}
+            ],
+            "reply": "把职业钩子和身份谜团放在同一句里。"
+        })).expect("normalize premise response");
+        assert_eq!(response.alternatives.len(), 2);
+        assert_eq!(response.alternatives[0], response.premise);
+        assert_eq!(response.reply, "把职业钩子和身份谜团放在同一句里。");
+    }
+
+    #[test]
+    fn premise_response_requires_a_real_sentence() {
+        let error = normalize_premise_response(json!({"premise": "太短"})).expect_err("short premise should fail");
+        assert!(error.contains("至少需要 12"));
     }
 
     #[test]

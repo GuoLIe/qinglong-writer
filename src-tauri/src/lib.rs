@@ -1,8 +1,10 @@
 mod browser;
 mod db;
+mod deepseek_web;
 mod engine;
 mod models;
 mod scan;
+mod zhipu_web;
 
 use db::AppState;
 use models::*;
@@ -48,6 +50,11 @@ async fn generate_next_step(state: State<'_, AppState>, project_id: String) -> R
 }
 
 #[tauri::command]
+async fn assist_premise(state: State<'_, AppState>, input: PremiseAssistInput) -> Result<PremiseAssistResponse, String> {
+    engine::assist_premise(state, input).await
+}
+
+#[tauri::command]
 fn update_chapter(state: State<'_, AppState>, chapter_id: String, input: UpdateChapterInput) -> Result<ProjectBundle, String> {
     let settings = db::read_settings(&state.settings_path)?;
     let mut connection = state.db.lock().map_err(|_| locked())?;
@@ -72,6 +79,11 @@ fn restore_chapter_revision(state: State<'_, AppState>, chapter_id: String, revi
 #[tauri::command]
 async fn reanalyze_chapter(state: State<'_, AppState>, chapter_id: String) -> Result<ProjectBundle, String> {
     engine::reanalyze_chapter(state, chapter_id).await
+}
+
+#[tauri::command]
+async fn deslop_chapter(state: State<'_, AppState>, input: DeslopChapterInput) -> Result<ProjectBundle, String> {
+    engine::deslop_chapter(state, input).await
 }
 
 #[tauri::command]
@@ -119,25 +131,36 @@ fn save_model_profile(state: State<'_, AppState>, input: SaveModelProfileInput) 
 #[tauri::command]
 fn get_model_settings(state: State<'_, AppState>) -> Result<ModelSettings, String> {
     let settings = db::read_settings(&state.settings_path)?;
+    let has_api_key = !settings.api_key.is_empty();
     Ok(ModelSettings {
-        base_url: settings.base_url,
-        model: settings.model,
-        provider_name: settings.provider_name,
-        has_api_key: !settings.api_key.is_empty(),
-        api_key: None,
-        request_interval_ms: settings.request_interval_ms,
+          base_url: settings.base_url,
+          model: settings.model,
+          provider_name: settings.provider_name,
+          adapter_mode: settings.adapter_mode,
+          has_api_key,
+          api_key: None,
+          request_interval_ms: settings.request_interval_ms,
     })
 }
 
 #[tauri::command]
 fn save_model_settings(state: State<'_, AppState>, settings: ModelSettings) -> Result<EngineInfo, String> {
     let current = db::read_settings(&state.settings_path)?;
+    let adapter_mode = if settings.adapter_mode.trim().eq_ignore_ascii_case("deepseek_web") {
+        "deepseek_web"
+    } else if settings.adapter_mode.trim().eq_ignore_ascii_case("zhipu_web") {
+        "zhipu_web"
+    } else {
+        "openai"
+    };
     let stored = StoredModelSettings {
-        profile_id: current.profile_id,
-        base_url: if settings.base_url.trim().is_empty() { "https://api.openai.com/v1".into() } else { settings.base_url.trim().trim_end_matches('/').to_string() },
-        model: settings.model.trim().to_string(), provider_name: settings.provider_name.trim().to_string(),
-        request_interval_ms: settings.request_interval_ms.clamp(0, 300_000),
-        api_key: settings.api_key.filter(|value| !value.trim().is_empty()).map(|value| value.trim().to_string()).unwrap_or(current.api_key),
+          profile_id: current.profile_id,
+          base_url: if adapter_mode == "deepseek_web" { "https://chat.deepseek.com/api/v0".into() } else if adapter_mode == "zhipu_web" { "https://chatglm.cn/chatglm/backend-api".into() } else if settings.base_url.trim().is_empty() { "https://api.openai.com/v1".into() } else { settings.base_url.trim().trim_end_matches('/').to_string() },
+          model: if adapter_mode == "deepseek_web" && settings.model.trim().is_empty() { "deepseek-web".into() } else if adapter_mode == "zhipu_web" && settings.model.trim().is_empty() { "chatglm".into() } else { settings.model.trim().to_string() },
+          provider_name: if adapter_mode == "deepseek_web" && settings.provider_name.trim().is_empty() { "DeepSeek 网页反代".into() } else if adapter_mode == "zhipu_web" && settings.provider_name.trim().is_empty() { "智谱清言网页反代".into() } else { settings.provider_name.trim().to_string() },
+          adapter_mode: adapter_mode.into(),
+          request_interval_ms: settings.request_interval_ms.clamp(0, 300_000),
+        api_key: settings.api_key.filter(|value| !value.trim().is_empty()).map(|value| db::normalize_bearer_token(&value)).unwrap_or(current.api_key),
     };
     db::write_settings(&state.settings_path, &stored)?;
     Ok(db::engine_info(&stored))
@@ -308,8 +331,9 @@ pub fn run() {
             app.manage(state); Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            list_projects, get_project_bundle, create_project, update_project_status, generate_next_step,
-            update_chapter, list_chapter_revisions, restore_chapter_revision, reanalyze_chapter,
+        list_projects, get_project_bundle, create_project, update_project_status, generate_next_step,
+            assist_premise,
+            update_chapter, list_chapter_revisions, restore_chapter_revision, reanalyze_chapter, deslop_chapter,
             delete_entity, list_trash, restore_trash_item, permanently_delete_trash_item, empty_trash,
             list_model_profiles, save_model_profile, get_model_settings, save_model_settings,
             list_skills, list_skill_versions, save_skill_draft, publish_skill_version, activate_skill_version, set_skill_enabled, check_skill_updates,

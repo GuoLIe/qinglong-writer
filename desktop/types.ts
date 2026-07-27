@@ -1,6 +1,7 @@
 export type StoryStage = "setup" | "outline" | "drafting" | "review" | "short_concept" | "short_outline" | "short_drafting" | "short_review" | "finished";
 export type ProjectStatus = "ready" | "running" | "paused" | "failed" | "finished";
 export type ProjectKind = "long" | "short";
+export type ModelAdapterMode = "openai" | "deepseek_web" | "zhipu_web";
 
 export interface StoryProject {
   id: string; title: string; genre: string; platform: string; premise: string; tone: string;
@@ -21,12 +22,19 @@ export interface CreateProjectInput {
   title: string; genre: string; platform: string; premise: string; tone: string; targetWords: number; kind: ProjectKind;
   shortSpec?: { targetEmotion: string; pointOfView: string; platformTemplate: string; workflowMode: string; sectionCount: number };
 }
+export interface PremiseChatMessage { role: "user" | "assistant"; content: string; }
+export interface PremiseAssistInput {
+  kind: ProjectKind; title: string; genre: string; platform: string; tone: string; targetWords: number;
+  currentPremise: string; instruction: string; history: PremiseChatMessage[];
+}
+export interface PremiseAssistResponse { premise: string; alternatives: string[]; reply: string; }
 export interface UpdateChapterInput { title: string; outline: string; content: string; summary: string; }
+export interface DeslopChapterInput { chapterId: string; instruction?: string; }
 export interface ChapterRevision { id: string; chapterId: string; version: number; title: string; outline: string; content: string; summary: string; wordCount: number; reviewScore: number; source: string; createdAt: string; }
 
 export interface TrashItem { id: string; entityType: string; entityId: string; parentId: string | null; displayName: string; deletedAt: string; }
-export interface ModelProfile { id: string; name: string; baseUrl: string; model: string; providerName: string; hasApiKey: boolean; isDefault: boolean; requestIntervalMs: number; createdAt: string; updatedAt: string; }
-export interface SaveModelProfileInput { id?: string; name: string; baseUrl: string; model: string; providerName: string; apiKey?: string; isDefault: boolean; requestIntervalMs: number; }
+export interface ModelProfile { id: string; name: string; baseUrl: string; model: string; providerName: string; adapterMode: ModelAdapterMode; hasApiKey: boolean; isDefault: boolean; requestIntervalMs: number; createdAt: string; updatedAt: string; }
+export interface SaveModelProfileInput { id?: string; name: string; baseUrl: string; model: string; providerName: string; adapterMode: ModelAdapterMode; apiKey?: string; isDefault: boolean; requestIntervalMs: number; }
 
 export interface SkillDefinition { id: string; slug: string; name: string; description: string; category: string; enabled: boolean; executable: boolean; activeVersionId: string; upstreamVersion: string; upstreamCommit: string; }
 export interface SkillVersion { id: string; skillId: string; version: string; status: "draft" | "published"; source: "builtin" | "user" | "upstream"; markdown: string; referencesJson: string; parametersJson: string; modelProfileId: string | null; parentVersionId: string | null; changelog: string; checksum: string; createdAt: string; publishedAt: string | null; }

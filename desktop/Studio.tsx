@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { api } from "./bridge";
 import type {
   BrowserSessionStatus, Chapter, ChapterRevision, CreateProjectInput, CreateScanJobInput, ModelProfile,
-  ProjectBundle, ProjectKind, SaveModelProfileInput, ScanBundle, ScanJob, SkillDefinition, SkillVersion,
+  PremiseChatMessage, ProjectBundle, ProjectKind, SaveModelProfileInput, ScanBundle, ScanJob, SkillDefinition, SkillVersion,
   StoryProject, TrashItem, UpdateChapterInput,
 } from "./types";
 
@@ -18,8 +18,17 @@ const entityNames: Record<string, string> = { project: "项目", chapter: "章�
 
 const longForm: CreateProjectInput = { title: "", genre: "都市异能", platform: "番茄小说", premise: "", tone: "强情节、快节奏、悬念递进", targetWords: 300000, kind: "long" };
 const shortForm: CreateProjectInput = { title: "", genre: "情感反转", platform: "知乎盐选", premise: "", tone: "高情绪密度、单线推进、反转克制", targetWords: 12000, kind: "short", shortSpec: { targetEmotion: "压抑后的释然", pointOfView: "第一人称", platformTemplate: "知乎盐选", workflowMode: "guided", sectionCount: 10 } };
+const shortGenreGroups = [
+  { label: "现实情感", options: ["情感反转", "现实婚姻", "家庭伦理", "亲情治愈", "女性成长", "职场成长"] },
+  { label: "言情爽文", options: ["现代言情", "古代言情", "甜宠", "追妻火葬场", "豪门恩怨", "重生复仇", "先婚后爱"] },
+  { label: "悬疑惊悚", options: ["悬疑推理", "刑侦探案", "惊悚恐怖", "规则怪谈", "民间奇闻", "脑洞悬疑"] },
+  { label: "都市脑洞", options: ["都市脑洞", "系统爽文", "直播文", "娱乐圈", "无限流"] },
+  { label: "古风幻想", options: ["宫斗宅斗", "古代权谋", "仙侠奇缘", "历史传奇"] },
+  { label: "科幻末世", options: ["科幻脑洞", "末世求生", "未来世界"] },
+  { label: "轻松其他", options: ["校园青春", "轻松日常", "无CP成长", "其他题材"] },
+] as const;
 const initialScan: CreateScanJobInput = { platform: "qidian", rankType: "yuepiao", channel: "male", sampleLimit: 20, detailDepth: "list" };
-const initialProfile: SaveModelProfileInput = { name: "新模型档案", baseUrl: "https://api.openai.com/v1", model: "", providerName: "OpenAI 兼容服务", apiKey: "", isDefault: false, requestIntervalMs: 3000 };
+const initialProfile: SaveModelProfileInput = { name: "新模型档案", baseUrl: "https://api.openai.com/v1", model: "", providerName: "OpenAI 兼容服务", adapterMode: "openai", apiKey: "", isDefault: false, requestIntervalMs: 3000 };
 
 function wordLabel(value: number) { return value >= 10000 ? `${(value / 10000).toFixed(value % 10000 ? 1 : 0)} 万` : String(value); }
 function dateLabel(value: string | null) { return value ? new Date(value).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—"; }
@@ -37,10 +46,16 @@ export function Studio() {
   const [error, setError] = useState("");
   const [createKind, setCreateKind] = useState<ProjectKind | null>(null);
   const [projectForm, setProjectForm] = useState<CreateProjectInput>(longForm);
+  const [premiseHistory, setPremiseHistory] = useState<PremiseChatMessage[]>([]);
+  const [premiseChatInput, setPremiseChatInput] = useState("");
+  const [premiseReply, setPremiseReply] = useState("");
+  const [premiseAlternatives, setPremiseAlternatives] = useState<string[]>([]);
+  const [premiseBusy, setPremiseBusy] = useState(false);
   const [activeArtifact, setActiveArtifact] = useState<ProjectBundle["artifacts"][number] | null>(null);
   const [editingChapter, setEditingChapter] = useState<Chapter | null>(null);
   const [chapterForm, setChapterForm] = useState<UpdateChapterInput>({ title: "", outline: "", content: "", summary: "" });
   const [revisions, setRevisions] = useState<ChapterRevision[]>([]);
+  const [deslopBusyChapterId, setDeslopBusyChapterId] = useState<string | null>(null);
   const autoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [scanJobs, setScanJobs] = useState<ScanJob[]>([]);
@@ -95,7 +110,42 @@ export function Studio() {
     return () => { if (autoTimer.current) clearTimeout(autoTimer.current); };
   }, [autoRun, busy, bundle, generate]);
 
-  const openCreate = (kind: ProjectKind) => { setCreateKind(kind); setProjectForm(kind === "short" ? structuredClone(shortForm) : { ...longForm }); };
+  const openCreate = (kind: ProjectKind) => {
+    setCreateKind(kind);
+    setProjectForm(kind === "short" ? structuredClone(shortForm) : { ...longForm });
+    setPremiseHistory([]);
+    setPremiseChatInput("");
+    setPremiseReply("");
+    setPremiseAlternatives([]);
+  };
+  const assistPremise = async (instruction: string) => {
+    const trimmed = instruction.trim();
+    if (!trimmed || premiseBusy) return;
+    setPremiseBusy(true); setError("");
+    try {
+      const result = await api.assistPremise({
+        kind: projectForm.kind,
+        title: projectForm.title,
+        genre: projectForm.genre,
+        platform: projectForm.platform,
+        tone: projectForm.tone,
+        targetWords: projectForm.targetWords,
+        currentPremise: projectForm.premise,
+        instruction: trimmed,
+        history: premiseHistory,
+      });
+      setProjectForm((current) => ({ ...current, premise: result.premise }));
+      setPremiseAlternatives(result.alternatives);
+      setPremiseReply(result.reply);
+      setPremiseHistory((items) => [...items, { role: "user" as const, content: trimmed }, { role: "assistant" as const, content: result.reply }].slice(-12));
+      setPremiseChatInput("");
+    } catch (reason) { fail(reason); } finally { setPremiseBusy(false); }
+  };
+  const generatePremise = () => void assistPremise("请自动生成 3 个差异化的一句话创意候选，优先选择最适合当前题材、平台和篇幅的一条。");
+  const submitPremiseChat = () => {
+    if (!premiseChatInput.trim()) return;
+    void assistPremise(premiseChatInput);
+  };
   const submitProject = async (event: FormEvent) => {
     event.preventDefault(); setBusy(true); setError("");
     try {
@@ -141,6 +191,23 @@ export function Studio() {
     setBusy(true); try { const result = await api.reanalyzeChapter(chapterId); setBundle(result); const current = result.chapters.find((item) => item.id === chapterId) || null; setEditingChapter(current); if (current) setChapterForm({ title: current.title, outline: current.outline, content: current.content, summary: current.summary }); notify("摘要、记忆与审稿结果已重建"); } catch (reason) { fail(reason); } finally { setBusy(false); }
   };
 
+  const deslopChapter = async (chapter: Chapter) => {
+    if (!chapter.content.trim() || deslopBusyChapterId) return;
+    setDeslopBusyChapterId(chapter.id); setError("");
+    try {
+      const result = await api.deslopChapter({ chapterId: chapter.id });
+      setBundle(result);
+      setProjects((items) => items.map((item) => item.id === result.project.id ? result.project : item));
+      const current = result.chapters.find((item) => item.id === chapter.id) || null;
+      if (editingChapter?.id === chapter.id && current) {
+        setEditingChapter(current);
+        setChapterForm({ title: current.title, outline: current.outline, content: current.content, summary: current.summary });
+        setRevisions(await api.chapterRevisions(current.id));
+      }
+      notify("已调用当前激活的去 AI Skill，正文已生成新版本");
+    } catch (reason) { fail(reason); } finally { setDeslopBusyChapterId(null); }
+  };
+
   const loadScans = async (selectedId?: string) => {
     const jobs = await api.scans(); setScanJobs(jobs); const id = selectedId || scanBundle?.job.id || jobs[0]?.id; if (id && jobs.some((job) => job.id === id)) setScanBundle(await api.scan(id)); else setScanBundle(null);
   };
@@ -150,7 +217,9 @@ export function Studio() {
       if (next === "scan") { await Promise.all([loadScans(), api.browserStatus().then(setBrowserStatus)]); }
       if (next === "skills") { const [items, modelItems] = await Promise.all([api.skills(), api.modelProfiles()]); setSkills(items); setProfiles(modelItems); if (items[0] && !selectedSkill) await selectSkill(items[0], items); }
       if (next === "trash") setTrash(await api.trash());
-      if (next === "models") setProfiles(await api.modelProfiles());
+      if (next === "models") {
+        setProfiles(await api.modelProfiles());
+      }
     } catch (reason) { fail(reason); }
   };
 
@@ -196,7 +265,7 @@ export function Studio() {
   };
 
   const saveProfile = async (event: FormEvent) => {
-    event.preventDefault(); setBusy(true); try { await api.saveModelProfile(profileForm); setProfiles(await api.modelProfiles()); setProfileForm(initialProfile); notify("模型档案和调用间隔已保存，API Key 已写入 Windows 凭据库"); } catch (reason) { fail(reason); } finally { setBusy(false); }
+    event.preventDefault(); setBusy(true); try { await api.saveModelProfile(profileForm); setProfiles(await api.modelProfiles()); setProfileForm(initialProfile); notify(["deepseek_web", "zhipu_web"].includes(profileForm.adapterMode) ? `${profileForm.adapterMode === "zhipu_web" ? "智谱清言" : "DeepSeek"} 网页反代档案已保存，Bearer 令牌已写入 Windows 凭据库` : "模型档案和调用间隔已保存，访问令牌已写入 Windows 凭据库"); } catch (reason) { fail(reason); } finally { setBusy(false); }
   };
 
   const completedWords = useMemo(() => bundle?.chapters.reduce((sum, item) => sum + item.wordCount, 0) || 0, [bundle]);
@@ -225,15 +294,25 @@ export function Studio() {
 
     {createKind && <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && setCreateKind(null)}><form className="modal create-modal" onSubmit={submitProject}><header><div><span className="eyebrow">NEW {createKind === "short" ? "SHORT" : "LONG"} STORY</span><h2>建立{createKind === "short" ? "短篇" : "长篇"}小说项目</h2></div><button type="button" className="icon-button" onClick={() => setCreateKind(null)}>×</button></header><div className="form-grid">
       <label>书名<input required minLength={2} value={projectForm.title} onChange={(e) => setProjectForm({ ...projectForm, title: e.target.value })}/></label>
-      <label>题材<input value={projectForm.genre} onChange={(e) => setProjectForm({ ...projectForm, genre: e.target.value })}/></label>
+      <label>题材{createKind === "short" ? <select value={projectForm.genre} onChange={(e) => setProjectForm({ ...projectForm, genre: e.target.value })}>{shortGenreGroups.map((group) => <optgroup label={group.label} key={group.label}>{group.options.map((genre) => <option value={genre} key={genre}>{genre}</option>)}</optgroup>)}</select> : <input value={projectForm.genre} onChange={(e) => setProjectForm({ ...projectForm, genre: e.target.value })}/>}</label>
       <label>目标平台<select value={projectForm.platform} onChange={(e) => setProjectForm({ ...projectForm, platform: e.target.value })}>{(createKind === "short" ? ["知乎盐选", "番茄短故事", "小程序短篇", "七猫短篇", "通用短篇"] : ["番茄小说", "起点中文网", "七猫小说", "晋江文学城", "刺猬猫"]).map((item) => <option key={item}>{item}</option>)}</select></label>
       <label>目标字数<input type="number" min={createKind === "short" ? 8000 : 60000} max={createKind === "short" ? 30000 : 2000000} step={1000} value={projectForm.targetWords} onChange={(e) => setProjectForm({ ...projectForm, targetWords: Number(e.target.value) })}/></label>
-      <label className="wide">一句话创意<textarea required minLength={12} rows={3} value={projectForm.premise} onChange={(e) => setProjectForm({ ...projectForm, premise: e.target.value })}/></label>
+      <div className="wide premise-assistant">
+        <div className="premise-heading"><label>一句话创意</label><span>{premiseBusy ? "AI 正在思考…" : "可手动编辑，或让 AI 帮你发散和改写"}</span></div>
+        <textarea required minLength={12} rows={3} value={projectForm.premise} onChange={(e) => setProjectForm({ ...projectForm, premise: e.target.value })}/>
+        <div className="premise-toolbar"><button type="button" className="assistant-button" disabled={premiseBusy} onClick={generatePremise}>{premiseBusy ? "生成中…" : "✦ AI 自动生成"}</button><small>会结合题材、平台、篇幅和创作基调</small></div>
+        {premiseAlternatives.length > 0 && <div className="premise-alternatives"><span>候选创意（点击回填）</span>{premiseAlternatives.map((item, index) => <button type="button" key={`${item}-${index}`} className={item === projectForm.premise ? "selected" : ""} onClick={() => setProjectForm({ ...projectForm, premise: item })}>{item}</button>)}</div>}
+        <div className="premise-chat">
+          <div className="premise-chat-title"><div><b>和 AI 对话修改创意</b><small>例如：把主角改成女记者，增加悬疑感，结尾要有反转</small></div>{premiseReply && <span>已更新创意</span>}</div>
+          {premiseHistory.length > 0 && <div className="premise-chat-log">{premiseHistory.slice(-6).map((item, index) => <div className={`premise-message ${item.role}`} key={`${item.role}-${index}`}><i>{item.role === "user" ? "你" : "AI"}</i><p>{item.content}</p></div>)}</div>}
+          <div className="premise-chat-input"><input placeholder="告诉 AI 你想怎么改…" value={premiseChatInput} onChange={(e) => setPremiseChatInput(e.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); submitPremiseChat(); } }}/><button type="button" className="ghost" disabled={premiseBusy || !premiseChatInput.trim()} onClick={submitPremiseChat}>发送</button></div>
+        </div>
+      </div>
       <label className="wide">创作基调<input value={projectForm.tone} onChange={(e) => setProjectForm({ ...projectForm, tone: e.target.value })}/></label>
       {createKind === "short" && projectForm.shortSpec && <><label>目标情绪<input value={projectForm.shortSpec.targetEmotion} onChange={(e) => setProjectForm({ ...projectForm, shortSpec: { ...projectForm.shortSpec!, targetEmotion: e.target.value } })}/></label><label>叙事视角<select value={projectForm.shortSpec.pointOfView} onChange={(e) => setProjectForm({ ...projectForm, shortSpec: { ...projectForm.shortSpec!, pointOfView: e.target.value } })}><option>第一人称</option><option>第三人称限知</option></select></label><label>分节数<input type="number" min={8} max={20} value={projectForm.shortSpec.sectionCount} onChange={(e) => setProjectForm({ ...projectForm, shortSpec: { ...projectForm.shortSpec!, sectionCount: Number(e.target.value) } })}/></label><label>工作流<select value={projectForm.shortSpec.workflowMode} onChange={(e) => setProjectForm({ ...projectForm, shortSpec: { ...projectForm.shortSpec!, workflowMode: e.target.value } })}><option value="guided">分步引导</option><option value="one_click">一键生成</option></select></label></>}
     </div><footer><button type="button" className="ghost" onClick={() => setCreateKind(null)}>取消</button><button className="primary" disabled={busy}>{busy ? "建立中…" : "建立项目"}</button></footer></form></div>}
 
-    {editingChapter && <div className="drawer-backdrop"><form className="chapter-drawer" onSubmit={saveChapter}><header><div><span className="eyebrow">VERSIONED EDITOR</span><h2>第 {editingChapter.chapterNo} {bundle?.project.kind === "short" ? "节" : "章"}</h2></div><button type="button" className="icon-button" onClick={() => setEditingChapter(null)}>×</button></header><div className="drawer-body"><section className="editor-fields"><label>标题<input value={chapterForm.title} onChange={(e) => setChapterForm({ ...chapterForm, title: e.target.value })}/></label><label>细纲<textarea rows={4} value={chapterForm.outline} onChange={(e) => setChapterForm({ ...chapterForm, outline: e.target.value })}/></label><label>正文<textarea className="manuscript-editor" rows={18} value={chapterForm.content} onChange={(e) => setChapterForm({ ...chapterForm, content: e.target.value })}/></label><label>摘要<textarea rows={3} value={chapterForm.summary} onChange={(e) => setChapterForm({ ...chapterForm, summary: e.target.value })}/></label></section><aside className="revision-panel"><h3>版本历史</h3><p>每次保存都会生成不可变版本。</p>{revisions.map((revision) => <div className="revision-item" key={revision.id}><b>v{revision.version}</b><span>{dateLabel(revision.createdAt)}</span><small>{revision.source} · {revision.wordCount} 字</small><button type="button" onClick={() => void restoreRevision(revision.id)}>恢复</button></div>)}{!revisions.length && <div className="muted-card">保存后会出现版本记录</div>}</aside></div><footer><div>{editingChapter.analysisStatus === "stale" && <button type="button" className="warning" disabled={busy} onClick={() => void reanalyze(editingChapter.id)}>重新分析摘要与记忆</button>}</div><div><button type="button" className="ghost" onClick={() => setEditingChapter(null)}>关闭</button><button className="primary" disabled={busy}>保存新版本</button></div></footer></form></div>}
+         {editingChapter && <div className="drawer-backdrop"><form className="chapter-drawer" onSubmit={saveChapter}><header><div><span className="eyebrow">VERSIONED EDITOR</span><h2>第 {editingChapter.chapterNo} {bundle?.project.kind === "short" ? "节" : "章"}</h2></div><button type="button" className="icon-button" onClick={() => setEditingChapter(null)}>×</button></header><div className="drawer-body"><section className="editor-fields"><label>标题<input value={chapterForm.title} onChange={(e) => setChapterForm({ ...chapterForm, title: e.target.value })}/></label><label>细纲<textarea rows={4} value={chapterForm.outline} onChange={(e) => setChapterForm({ ...chapterForm, outline: e.target.value })}/></label><label>正文<textarea className="manuscript-editor" rows={18} value={chapterForm.content} onChange={(e) => setChapterForm({ ...chapterForm, content: e.target.value })}/></label><label>摘要<textarea rows={3} value={chapterForm.summary} onChange={(e) => setChapterForm({ ...chapterForm, summary: e.target.value })}/></label></section><aside className="revision-panel"><h3>版本历史</h3><p>每次保存都会生成不可变版本。</p>{revisions.map((revision) => <div className="revision-item" key={revision.id}><b>v{revision.version}</b><span>{dateLabel(revision.createdAt)}</span><small>{revision.source} · {revision.wordCount} 字</small><button type="button" onClick={() => void restoreRevision(revision.id)}>恢复</button></div>)}{!revisions.length && <div className="muted-card">保存后会出现版本记录</div>}</aside></div><footer><div><button type="button" className="deslop-button" disabled={!editingChapter.content.trim() || deslopBusyChapterId !== null} title={editingChapter.content.trim() ? "调用当前激活的去 AI Skill，生成一个新版本" : "章节暂无正文"} onClick={() => void deslopChapter(editingChapter)}>{deslopBusyChapterId === editingChapter.id ? "处理中…" : "去 AI"}</button></div><div>{editingChapter.analysisStatus === "stale" && <button type="button" className="warning" disabled={busy} onClick={() => void reanalyze(editingChapter.id)}>重新分析摘要与记忆</button>}</div><div><button type="button" className="ghost" onClick={() => setEditingChapter(null)}>关闭</button><button className="primary" disabled={busy}>保存新版本</button></div></footer></form></div>}
 
     {activeArtifact && <div className="drawer-backdrop" onMouseDown={(event) => event.target === event.currentTarget && setActiveArtifact(null)}><div className="document-drawer"><header><div><span className="eyebrow">DOCUMENT · V{activeArtifact.version}</span><h2>{activeArtifact.title}</h2></div><button className="icon-button" onClick={() => setActiveArtifact(null)}>×</button></header><pre>{activeArtifact.content}</pre></div></div>}
   </div>;
@@ -249,7 +328,7 @@ export function Studio() {
         {project.kind === "short" && bundle.shortSpec && <section className="concept-strip"><div><span>目标情绪</span><b>{bundle.shortSpec.targetEmotion}</b></div><div><span>叙事视角</span><b>{bundle.shortSpec.pointOfView}</b></div><div><span>核心反转</span><b>{bundle.shortSpec.coreReversal || "等待生成"}</b></div></section>}
         <section className="section-block"><div className="section-title"><div><span className="eyebrow">CORE DOCUMENTS</span><h2>核心文档</h2></div></div><div className="card-grid">{bundle.artifacts.map((artifact) => <article className="document-card" key={artifact.id}><div><span>V{artifact.version}</span><button onClick={() => void removeEntity("artifact", artifact.id, artifact.title)}>删除</button></div><h3>{artifact.title}</h3><p>{artifact.content.replace(/[#*]/g, "").slice(0, 130)}…</p><button className="text-button" onClick={() => setActiveArtifact(artifact)}>打开文档 →</button></article>)}{!bundle.artifacts.length && <div className="muted-card">点击“生成下一步”创建首份核心文档。</div>}</div></section>
         <section className="section-block"><div className="section-title"><div><span className="eyebrow">RECENT RUNS</span><h2>生成记录</h2></div></div><div className="run-list">{bundle.runs.slice(0, 6).map((run) => <div key={run.id}><i className={run.status}></i><span><b>{stageNames[run.stage] || run.stage}</b><small>{run.message}</small></span><time>{dateLabel(run.createdAt)}</time><button onClick={() => void removeEntity("run", run.id, run.message)}>删除</button></div>)}</div></section>
-      </> : projectView === "chapters" ? <section className="section-block"><div className="section-title"><div><span className="eyebrow">VERSIONED MANUSCRIPT</span><h2>{unit}节工坊</h2></div><p>可编辑正文与细纲；保存后不会自动覆盖记忆，需要手动重新分析。</p></div><div className="chapter-list">{bundle.chapters.map((chapter) => <article key={chapter.id} className={chapter.analysisStatus === "stale" ? "stale" : ""}><div className="chapter-number">{String(chapter.chapterNo).padStart(2, "0")}</div><div className="chapter-copy"><h3>{chapter.title || `未命名第${chapter.chapterNo}${unit}`}</h3><p>{chapter.outline}</p><small>{chapter.status === "complete" ? `${chapter.wordCount} 字 · 审稿 ${chapter.reviewScore}` : "等待生成"}{chapter.analysisStatus === "stale" && " · 摘要/记忆待重分析"}</small></div><div className="chapter-actions"><button onClick={() => void openChapter(chapter)}>编辑</button>{chapter.analysisStatus === "stale" && <button onClick={() => void reanalyze(chapter.id)}>重分析</button>}<button className="danger-link" onClick={() => void removeEntity("chapter", chapter.id, chapter.title)}>删除</button></div></article>)}</div></section> : projectView === "memory" ? <section className="section-block"><div className="section-title"><div><span className="eyebrow">STRUCTURED MEMORY</span><h2>故事记忆</h2></div></div><div className="memory-grid">{bundle.memory.map((item) => <article key={item.id}><div><span>{item.type}</span><em>{item.importance}</em></div><h3>{item.title}</h3><p>{item.content}</p><footer>第 {item.chapterNo} {unit}<button onClick={() => void removeEntity("memory", item.id, item.title)}>删除</button></footer></article>)}{!bundle.memory.length && <div className="muted-card">章节完成后会自动提取人物、伏笔、时间线与世界规则。</div>}</div></section> : <section className="section-block"><div className="section-title"><div><span className="eyebrow">QUALITY REVIEW</span><h2>质量审稿</h2></div></div><div className="issue-list">{bundle.issues.map((issue) => <article key={issue.id}><span className={`severity ${issue.severity}`}>{issue.severity}</span><div><h3>第 {issue.chapterNo} {unit} · {issue.category}</h3><p>{issue.message}</p></div><em>{issue.status}</em><button onClick={() => void removeEntity("issue", issue.id, issue.message)}>删除</button></article>)}</div></section>}</div>
+           </> : projectView === "chapters" ? <section className="section-block"><div className="section-title"><div><span className="eyebrow">VERSIONED MANUSCRIPT</span><h2>{unit}节工坊</h2></div><p>可编辑正文与细纲；保存后不会自动覆盖记忆，需要手动重新分析。</p></div><div className="chapter-list">{bundle.chapters.map((chapter) => <article key={chapter.id} className={chapter.analysisStatus === "stale" ? "stale" : ""}><div className="chapter-number">{String(chapter.chapterNo).padStart(2, "0")}</div><div className="chapter-copy"><h3>{chapter.title || `未命名第${chapter.chapterNo}${unit}`}</h3><p>{chapter.outline}</p><small>{chapter.status === "complete" ? `${chapter.wordCount} 字 · 审稿 ${chapter.reviewScore}` : "等待生成"}{chapter.analysisStatus === "stale" && " · 摘要/记忆待重分析"}</small></div><div className="chapter-actions"><button onClick={() => void openChapter(chapter)}>编辑</button>{chapter.analysisStatus === "stale" && <button onClick={() => void reanalyze(chapter.id)}>重分析</button>}<button type="button" className="deslop-button" disabled={!chapter.content.trim() || deslopBusyChapterId !== null} title={chapter.content.trim() ? "调用当前激活的去 AI Skill，生成一个新版本" : "章节暂无正文"} onClick={() => void deslopChapter(chapter)}>{deslopBusyChapterId === chapter.id ? "处理中…" : "去 AI"}</button><button className="danger-link" onClick={() => void removeEntity("chapter", chapter.id, chapter.title)}>删除</button></div></article>)}</div></section> : projectView === "memory" ? <section className="section-block"><div className="section-title"><div><span className="eyebrow">STRUCTURED MEMORY</span><h2>故事记忆</h2></div></div><div className="memory-grid">{bundle.memory.map((item) => <article key={item.id}><div><span>{item.type}</span><em>{item.importance}</em></div><h3>{item.title}</h3><p>{item.content}</p><footer>第 {item.chapterNo} {unit}<button onClick={() => void removeEntity("memory", item.id, item.title)}>删除</button></footer></article>)}{!bundle.memory.length && <div className="muted-card">章节完成后会自动提取人物、伏笔、时间线与世界规则。</div>}</div></section> : <section className="section-block"><div className="section-title"><div><span className="eyebrow">QUALITY REVIEW</span><h2>质量审稿</h2></div></div><div className="issue-list">{bundle.issues.map((issue) => <article key={issue.id}><span className={`severity ${issue.severity}`}>{issue.severity}</span><div><h3>第 {issue.chapterNo} {unit} · {issue.category}</h3><p>{issue.message}</p></div><em>{issue.status}</em><button onClick={() => void removeEntity("issue", issue.id, issue.message)}>删除</button></article>)}</div></section>}</div>
     </>;
   }
 
@@ -262,9 +341,9 @@ export function Studio() {
   }
 
   function renderModels() {
-    return <><header className="topbar"><div><span className="eyebrow">MODEL PROFILES</span><h1>模型档案</h1><p>不同 Skill 可绑定不同模型；调用间隔对该档案的所有 AI 请求生效。</p></div></header><div className="content-area model-layout">
-      <section className="profile-list">{profiles.map((profile) => <article key={profile.id}><div><span className={`status-dot ${profile.hasApiKey ? "connected" : ""}`}></span><div><h3>{profile.name} {profile.isDefault && <em>默认</em>}</h3><p>{profile.providerName} · {profile.model || "演示引擎"}</p><small>{profile.baseUrl}</small><small>调用间隔：{profile.requestIntervalMs ? `${profile.requestIntervalMs / 1000} 秒` : "不限制"}</small></div></div><div><button onClick={() => setProfileForm({ id: profile.id, name: profile.name, baseUrl: profile.baseUrl, model: profile.model, providerName: profile.providerName, apiKey: "", isDefault: profile.isDefault, requestIntervalMs: profile.requestIntervalMs })}>编辑</button><button className="danger-link" onClick={() => void removeEntity("model_profile", profile.id, profile.name)}>删除</button></div></article>)}</section>
-      <form className="profile-form" onSubmit={saveProfile}><span className="eyebrow">{profileForm.id ? "EDIT PROFILE" : "NEW PROFILE"}</span><h2>{profileForm.id ? "编辑模型档案" : "添加模型档案"}</h2><label>档案名称<input value={profileForm.name} onChange={(e) => setProfileForm({ ...profileForm, name: e.target.value })}/></label><label>服务名称<input value={profileForm.providerName} onChange={(e) => setProfileForm({ ...profileForm, providerName: e.target.value })}/></label><label>Base URL<input value={profileForm.baseUrl} onChange={(e) => setProfileForm({ ...profileForm, baseUrl: e.target.value })}/></label><label>模型 ID<input value={profileForm.model} onChange={(e) => setProfileForm({ ...profileForm, model: e.target.value })} placeholder="留空使用桌面演示引擎"/></label><label>API Key<input type="password" value={profileForm.apiKey || ""} onChange={(e) => setProfileForm({ ...profileForm, apiKey: e.target.value })} placeholder={profileForm.id ? "留空则保留原值" : "仅存入系统凭据库"}/></label><label>调用间隔（秒）<input type="number" min={0} max={300} step={0.5} value={profileForm.requestIntervalMs / 1000} onChange={(e) => setProfileForm({ ...profileForm, requestIntervalMs: Math.min(300000, Math.max(0, Math.round(Number(e.target.value || 0) * 1000))) })}/><small className="field-help">0 表示不限制。可缓解请求过快，但不能恢复已经用尽的账户额度。</small></label><label className="check"><input type="checkbox" checked={profileForm.isDefault} onChange={(e) => setProfileForm({ ...profileForm, isDefault: e.target.checked })}/>设为默认模型</label><div><button type="button" className="ghost" onClick={() => setProfileForm(initialProfile)}>清空</button><button className="primary" disabled={busy}>保存档案</button></div></form>
+    return <><header className="topbar"><div><span className="eyebrow">MODEL PROFILES</span><h1>模型档案</h1><p>普通档案调用 OpenAI 兼容接口；选择 DeepSeek 或智谱清言网页反代后只需填写 Bearer 令牌，连接参数会自动设置。</p></div></header><div className="content-area model-layout">
+      <section className="profile-list">{profiles.map((profile) => { const isDeepSeekWeb = profile.adapterMode === "deepseek_web"; const isZhipuWeb = profile.adapterMode === "zhipu_web"; return <article key={profile.id}><div><span className={`status-dot ${profile.hasApiKey ? "connected" : ""}`}></span><div><h3>{profile.name} {profile.isDefault && <em>默认</em>}</h3><p>{profile.providerName} · {profile.model || "演示引擎"}</p><small>{isDeepSeekWeb ? "DeepSeek 网页反代 · Bearer 令牌" : isZhipuWeb ? "智谱清言网页反代 · Bearer 令牌" : profile.baseUrl}</small><small>调用间隔：{profile.requestIntervalMs ? `${profile.requestIntervalMs / 1000} 秒` : "不限制"}</small></div></div><div><button onClick={() => setProfileForm({ id: profile.id, name: profile.name, baseUrl: profile.baseUrl, model: profile.model, providerName: profile.providerName, adapterMode: profile.adapterMode || "openai", apiKey: "", isDefault: profile.isDefault, requestIntervalMs: profile.requestIntervalMs })}>编辑</button><button className="danger-link" onClick={() => void removeEntity("model_profile", profile.id, profile.name)}>删除</button></div></article>; })}</section>
+      <form className="profile-form" onSubmit={saveProfile}><span className="eyebrow">{profileForm.id ? "EDIT PROFILE" : "NEW PROFILE"}</span><h2>{profileForm.id ? "编辑模型档案" : "添加模型档案"}</h2><label>档案名称<input value={profileForm.name} onChange={(e) => setProfileForm({ ...profileForm, name: e.target.value })}/></label><label>连接方式<select value={profileForm.adapterMode} onChange={(e) => { const adapterMode = e.target.value as SaveModelProfileInput["adapterMode"]; const isDeepSeekWeb = adapterMode === "deepseek_web"; const isZhipuWeb = adapterMode === "zhipu_web"; setProfileForm({ ...profileForm, adapterMode, baseUrl: isDeepSeekWeb ? "https://chat.deepseek.com/api/v0" : isZhipuWeb ? "https://chatglm.cn/chatglm/backend-api" : profileForm.baseUrl, model: isDeepSeekWeb ? "deepseek-web" : isZhipuWeb ? "chatglm" : profileForm.model, providerName: isDeepSeekWeb ? "DeepSeek 网页反代" : isZhipuWeb ? "智谱清言网页反代" : profileForm.providerName }); }}><option value="openai">OpenAI 兼容接口</option><option value="deepseek_web">DeepSeek 网页反代（Bearer）</option><option value="zhipu_web">智谱清言网页反代（Bearer）</option></select></label>{profileForm.adapterMode === "deepseek_web" ? <div className="field-help proxy-warning">只需填写你本人 DeepSeek 网页账号的 Bearer 令牌。系统会调用 DeepSeek 网页协议并保留其会话额度；不会绕过验证码、风控或账户限制。</div> : profileForm.adapterMode === "zhipu_web" ? <div className="field-help proxy-warning">只需填写你本人智谱清言网页账号的 chatglm_refresh_token（Bearer 令牌）。系统会调用网页流式接口；网页协议可能变化，请仅用于你本人账号并遵守服务协议。</div> : <><label>服务名称<input value={profileForm.providerName} onChange={(e) => setProfileForm({ ...profileForm, providerName: e.target.value })}/></label><label>Base URL<input value={profileForm.baseUrl} onChange={(e) => setProfileForm({ ...profileForm, baseUrl: e.target.value })}/><small className="field-help">例如 https://api.openai.com/v1；接口需要兼容 /chat/completions。</small></label><label>模型 ID<input value={profileForm.model} onChange={(e) => setProfileForm({ ...profileForm, model: e.target.value })} placeholder="例如 gpt-4o-mini"/></label></>}<label>Bearer 令牌<input type="password" value={profileForm.apiKey || ""} onChange={(e) => setProfileForm({ ...profileForm, apiKey: e.target.value })} placeholder={profileForm.id ? "留空则保留原值" : "仅存入 Windows 凭据库"}/></label><label>调用间隔（秒）<input type="number" min={0} max={300} step={0.5} value={profileForm.requestIntervalMs / 1000} onChange={(e) => setProfileForm({ ...profileForm, requestIntervalMs: Math.min(300000, Math.max(0, Math.round(Number(e.target.value || 0) * 1000))) })}/><small className="field-help">0 表示不限制；网页端额度和服务限制仍然有效。</small></label><label className="check"><input type="checkbox" checked={profileForm.isDefault} onChange={(e) => setProfileForm({ ...profileForm, isDefault: e.target.checked })}/>设为默认模型</label><div><button type="button" className="ghost" onClick={() => setProfileForm(initialProfile)}>清空</button><button className="primary" disabled={busy}>保存档案</button></div></form>
     </div></>;
   }
 
