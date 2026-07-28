@@ -266,83 +266,140 @@ pub(crate) async fn request_json_with_skill(settings: &StoredModelSettings, skil
         tokio::time::sleep(delay).await;
     }
     let system_prompt = format!("{}\n\n当前启用的 Skill 指令：\n{}", SYSTEM_PROMPT, skill_prompt);
-    if settings.adapter_mode.trim().eq_ignore_ascii_case("zhipu_web") {
-        let completion = zhipu_web::complete(
-            &settings.api_key,
-            &settings.model,
-            &format!("{system_prompt}\n\n用户任务：\n{prompt}"),
-        ).await.map_err(|error| match error {
-            zhipu_web::ZhipuWebError::Authentication(detail) => ModelError::Authentication(detail),
-            zhipu_web::ZhipuWebError::RateLimit(detail) => ModelError::RateLimit(detail),
-            zhipu_web::ZhipuWebError::Timeout => ModelError::Timeout,
-            zhipu_web::ZhipuWebError::InvalidResponse(detail) => ModelError::InvalidResponse(detail),
-            zhipu_web::ZhipuWebError::Unavailable(detail) => ModelError::Unavailable(detail),
-        })?;
-        let value = parse_model_json(completion.content.trim())
-            .ok_or_else(|| ModelError::InvalidResponse("智谱清言网页没有返回合法 JSON".into()))?;
-        let provider = if settings.provider_name.is_empty() {
-            "智谱清言网页反代".to_string()
-        } else {
-            settings.provider_name.clone()
-        };
-        return Ok(Some((value, provider, completion.prompt_tokens + completion.completion_tokens)));
-    }
-    if settings.adapter_mode.trim().eq_ignore_ascii_case("deepseek_web") {
-        let completion = deepseek_web::complete(
-            &settings.api_key,
-            &settings.model,
-            &format!("{system_prompt}\n\n用户任务：\n{prompt}"),
-        ).await.map_err(|error| match error {
-            deepseek_web::DeepSeekWebError::Authentication(detail) => ModelError::Authentication(detail),
-            deepseek_web::DeepSeekWebError::RateLimit(detail) => ModelError::RateLimit(detail),
-            deepseek_web::DeepSeekWebError::Timeout => ModelError::Timeout,
-            deepseek_web::DeepSeekWebError::InvalidResponse(detail) => ModelError::InvalidResponse(detail),
-            deepseek_web::DeepSeekWebError::Unavailable(detail) => ModelError::Unavailable(detail),
-        })?;
-        let value = parse_model_json(completion.content.trim()).ok_or_else(|| {
-            let log_hint = completion.response_log_path.as_deref()
-                .map(|path| format!("；原始响应日志：{path}"))
-                .unwrap_or_default();
-            ModelError::InvalidResponse(format!("DeepSeek 网页没有返回合法 JSON{log_hint}"))
-        })?;
-        let provider = if settings.provider_name.is_empty() { "DeepSeek 网页反代".to_string() } else { settings.provider_name.clone() };
-        return Ok(Some((value, provider, completion.prompt_tokens + completion.completion_tokens)));
-    }
-    let endpoint = format!("{}/chat/completions", settings.base_url.trim_end_matches('/'));
-    let client = Client::builder().timeout(Duration::from_secs(90)).build()
-        .map_err(|error| ModelError::Unavailable(error.to_string()))?;
-    let response = client.post(endpoint)
-        .bearer_auth(&settings.api_key)
-        .json(&json!({
-            "model": settings.model,
-            "temperature": 0.82,
-            "messages": [
-                {"role": "system", "content": format!("{}\n\n当前启用的 Skill 指令：\n{}", SYSTEM_PROMPT, skill_prompt)},
-                {"role": "user", "content": prompt}
-            ]
-        }))
-        .send().await.map_err(|error| {
-            if error.is_timeout() { ModelError::Timeout } else { ModelError::Unavailable(error.to_string()) }
-        })?;
-    let status = response.status();
-    if !status.is_success() {
-        let detail = provider_detail(&response.text().await.unwrap_or_default());
-        return Err(match status.as_u16() {
-            401 | 403 => ModelError::Authentication(detail),
-            404 => ModelError::NotFound(detail),
-            429 => ModelError::RateLimit(detail),
-            _ => ModelError::Unavailable(format!("HTTP {}：{}", status.as_u16(), detail)),
-        });
-    }
-    let payload: Value = response.json().await
-        .map_err(|_| ModelError::InvalidResponse("服务响应无法解析".into()))?;
-    let raw = payload.pointer("/choices/0/message/content").and_then(Value::as_str)
-        .ok_or_else(|| ModelError::InvalidResponse("缺少 choices[0].message.content".into()))?;
-    let value = parse_model_json(raw)
-        .ok_or_else(|| ModelError::InvalidResponse("未返回合法 JSON".into()))?;
-    let tokens = payload.pointer("/usage/total_tokens").and_then(Value::as_i64).unwrap_or(0);
-    let provider = if settings.provider_name.is_empty() { settings.model.clone() } else { settings.provider_name.clone() };
-    Ok(Some((value, provider, tokens)))
+    let request_text = format!("{system_prompt}\n\n用户任务：\n{prompt}");
+    let started_at = Instant::now();
+    let mut raw_response = String::new();
+    let result = async {
+        if settings.adapter_mode.trim().eq_ignore_ascii_case("zhipu_web") {
+            let completion = zhipu_web::complete(
+                &settings.api_key,
+                &settings.model,
+                &request_text,
+            ).await.map_err(|error| match error {
+                zhipu_web::ZhipuWebError::Authentication(detail) => ModelError::Authentication(detail),
+                zhipu_web::ZhipuWebError::RateLimit(detail) => ModelError::RateLimit(detail),
+                zhipu_web::ZhipuWebError::Timeout => ModelError::Timeout,
+                zhipu_web::ZhipuWebError::InvalidResponse(detail) => ModelError::InvalidResponse(detail),
+                zhipu_web::ZhipuWebError::Unavailable(detail) => ModelError::Unavailable(detail),
+            })?;
+            raw_response = completion.content.clone();
+            let value = parse_model_json(completion.content.trim())
+                .ok_or_else(|| ModelError::InvalidResponse("智谱清言网页没有返回合法 JSON".into()))?;
+            let provider = if settings.provider_name.is_empty() {
+                "智谱清言网页反代".to_string()
+            } else {
+                settings.provider_name.clone()
+            };
+            return Ok(Some((value, provider, completion.prompt_tokens + completion.completion_tokens)));
+        }
+        if settings.adapter_mode.trim().eq_ignore_ascii_case("deepseek_web") {
+            let completion = deepseek_web::complete(
+                &settings.api_key,
+                &settings.model,
+                &request_text,
+            ).await.map_err(|error| match error {
+                deepseek_web::DeepSeekWebError::Authentication(detail) => ModelError::Authentication(detail),
+                deepseek_web::DeepSeekWebError::RateLimit(detail) => ModelError::RateLimit(detail),
+                deepseek_web::DeepSeekWebError::Timeout => ModelError::Timeout,
+                deepseek_web::DeepSeekWebError::InvalidResponse(detail) => ModelError::InvalidResponse(detail),
+                deepseek_web::DeepSeekWebError::Unavailable(detail) => ModelError::Unavailable(detail),
+            })?;
+            raw_response = completion.content.clone();
+            let value = parse_model_json(completion.content.trim()).ok_or_else(|| {
+                let log_hint = completion.response_log_path.as_deref()
+                    .map(|path| format!("；原始响应日志：{path}"))
+                    .unwrap_or_default();
+                ModelError::InvalidResponse(format!("DeepSeek 网页没有返回合法 JSON{log_hint}"))
+            })?;
+            let provider = if settings.provider_name.is_empty() { "DeepSeek 网页反代".to_string() } else { settings.provider_name.clone() };
+            return Ok(Some((value, provider, completion.prompt_tokens + completion.completion_tokens)));
+        }
+        let endpoint = format!("{}/chat/completions", settings.base_url.trim_end_matches('/'));
+        let client = Client::builder().timeout(Duration::from_secs(90)).build()
+            .map_err(|error| ModelError::Unavailable(error.to_string()))?;
+        let response = client.post(endpoint)
+            .bearer_auth(&settings.api_key)
+            .json(&json!({
+                "model": settings.model,
+                "temperature": 0.82,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": prompt.as_str()}
+                ]
+            }))
+            .send().await.map_err(|error| {
+                if error.is_timeout() { ModelError::Timeout } else { ModelError::Unavailable(error.to_string()) }
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            raw_response = body.clone();
+            let detail = provider_detail(&body);
+            return Err(match status.as_u16() {
+                401 | 403 => ModelError::Authentication(detail),
+                404 => ModelError::NotFound(detail),
+                429 => ModelError::RateLimit(detail),
+                _ => ModelError::Unavailable(format!("HTTP {}：{}", status.as_u16(), detail)),
+            });
+        }
+        let body = response.text().await
+            .map_err(|_| ModelError::InvalidResponse("服务响应无法读取".into()))?;
+        raw_response = body.clone();
+        let payload: Value = serde_json::from_str(&body)
+            .map_err(|_| ModelError::InvalidResponse("服务响应无法解析".into()))?;
+        let raw = payload.pointer("/choices/0/message/content").and_then(Value::as_str)
+            .ok_or_else(|| ModelError::InvalidResponse("缺少 choices[0].message.content".into()))?;
+        raw_response = raw.to_string();
+        let value = parse_model_json(raw)
+            .ok_or_else(|| ModelError::InvalidResponse("未返回合法 JSON".into()))?;
+        let tokens = payload.pointer("/usage/total_tokens").and_then(Value::as_i64).unwrap_or(0);
+        let provider = if settings.provider_name.is_empty() { settings.model.clone() } else { settings.provider_name.clone() };
+        Ok(Some((value, provider, tokens)))
+    }.await;
+    record_model_conversation(settings, &request_text, &raw_response, &result, started_at.elapsed());
+    result
+}
+
+fn record_model_conversation(
+    settings: &StoredModelSettings,
+    request_text: &str,
+    raw_response: &str,
+    result: &Result<Option<(Value, String, i64)>, ModelError>,
+    duration: Duration,
+) {
+    let default_provider = if settings.provider_name.is_empty() {
+        settings.model.as_str()
+    } else {
+        settings.provider_name.as_str()
+    };
+    let (provider, response_text, status, error_message, tokens) = match result {
+        Ok(Some((value, provider, tokens))) => (
+            provider.as_str(),
+            if raw_response.trim().is_empty() {
+                serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+            } else {
+                raw_response.to_string()
+            },
+            "success",
+            String::new(),
+            *tokens,
+        ),
+        Ok(None) => (default_provider, raw_response.to_string(), "skipped", String::new(), 0),
+        Err(error) => (default_provider, raw_response.to_string(), "error", error.to_string(), 0),
+    };
+    db::record_model_conversation(
+        settings.conversation_db_path.as_deref(),
+        &settings.profile_id,
+        provider,
+        &settings.model,
+        &settings.adapter_mode,
+        request_text,
+        &response_text,
+        status,
+        &error_message,
+        tokens,
+        duration.as_millis() as i64,
+    );
 }
 
 fn premise_string(value: &Value, keys: &[&str]) -> Option<String> {
@@ -1016,6 +1073,7 @@ mod tests {
             adapter_mode: "openai".into(),
             request_interval_ms: 0,
             api_key: "secret".into(),
+            conversation_db_path: None,
         }
     }
 

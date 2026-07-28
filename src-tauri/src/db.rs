@@ -2,7 +2,7 @@ use crate::models::*;
 use chrono::Utc;
 use keyring::{Entry, Error as KeyringError};
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use std::{collections::HashSet, fs, io::ErrorKind, path::PathBuf, sync::Mutex};
+use std::{collections::HashSet, fs, io::ErrorKind, path::{Path, PathBuf}, sync::Mutex};
 use uuid::Uuid;
 
 const CREDENTIAL_SERVICE: &str = "com.qinglong.storyassistant";
@@ -65,6 +65,14 @@ pub fn initialize(database_path: PathBuf, settings_path: PathBuf) -> Result<AppS
               provider TEXT NOT NULL, message TEXT NOT NULL, tokens INTEGER NOT NULL DEFAULT 0,
               created_at TEXT NOT NULL, finished_at TEXT
             );
+            CREATE TABLE IF NOT EXISTS model_conversations (
+              id TEXT PRIMARY KEY, profile_id TEXT NOT NULL DEFAULT '', provider_name TEXT NOT NULL,
+              model TEXT NOT NULL, adapter_mode TEXT NOT NULL DEFAULT 'openai',
+              request_text TEXT NOT NULL, response_text TEXT NOT NULL DEFAULT '',
+              status TEXT NOT NULL, error_message TEXT NOT NULL DEFAULT '',
+              tokens INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS review_issues (
               id TEXT PRIMARY KEY, project_id TEXT NOT NULL, chapter_no INTEGER NOT NULL,
               severity TEXT NOT NULL, category TEXT NOT NULL, message TEXT NOT NULL,
@@ -72,6 +80,7 @@ pub fn initialize(database_path: PathBuf, settings_path: PathBuf) -> Result<AppS
             );
             CREATE INDEX IF NOT EXISTS memory_project_idx ON memory_items(project_id, chapter_no);
             CREATE INDEX IF NOT EXISTS runs_project_idx ON generation_runs(project_id, created_at);
+            CREATE INDEX IF NOT EXISTS model_conversations_created_idx ON model_conversations(created_at DESC);
             "#,
         )
         .map_err(|error| error.to_string())?;
@@ -367,6 +376,7 @@ pub fn read_settings(path: &PathBuf) -> Result<StoredModelSettings, String> {
         },
         Err(error) => return Err(format!("无法读取模型设置：{}", error)),
     };
+    settings.conversation_db_path = path.parent().map(|parent| parent.join("qinglong-story.db"));
 
     let legacy_api_key = normalize_bearer_token(&settings.api_key);
     settings.api_key = legacy_api_key.clone();
@@ -816,6 +826,82 @@ pub fn list_model_profiles(connection: &Connection) -> Result<Vec<ModelProfile>,
     })).collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
 }
 
+pub fn record_model_conversation(
+    database_path: Option<&Path>,
+    profile_id: &str,
+    provider_name: &str,
+    model: &str,
+    adapter_mode: &str,
+    request_text: &str,
+    response_text: &str,
+    status: &str,
+    error_message: &str,
+    tokens: i64,
+    duration_ms: i64,
+) {
+    let Some(database_path) = database_path else { return };
+    let Ok(connection) = Connection::open(database_path) else { return };
+    let _ = connection.execute(
+        "INSERT INTO model_conversations(
+          id,profile_id,provider_name,model,adapter_mode,request_text,response_text,
+          status,error_message,tokens,duration_ms,created_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        params![
+            new_id("conversation"),
+            profile_id,
+            provider_name,
+            model,
+            adapter_mode,
+            request_text,
+            response_text,
+            status,
+            error_message,
+            tokens.max(0),
+            duration_ms.max(0),
+            now(),
+        ],
+    );
+}
+
+pub fn list_model_conversations(connection: &Connection, limit: i64) -> Result<Vec<ModelConversation>, String> {
+    let limit = limit.clamp(1, 500);
+    let mut statement = connection.prepare(
+        "SELECT id,profile_id,provider_name,model,adapter_mode,request_text,response_text,
+                status,error_message,tokens,duration_ms,created_at
+         FROM model_conversations ORDER BY created_at DESC LIMIT ?",
+    ).map_err(|error| error.to_string())?;
+    let rows = statement.query_map([limit], |row| Ok(ModelConversation {
+        id: row.get(0)?,
+        profile_id: row.get(1)?,
+        provider_name: row.get(2)?,
+        model: row.get(3)?,
+        adapter_mode: row.get(4)?,
+        request_text: row.get(5)?,
+        response_text: row.get(6)?,
+        status: row.get(7)?,
+        error_message: row.get(8)?,
+        tokens: row.get(9)?,
+        duration_ms: row.get(10)?,
+        created_at: row.get(11)?,
+    })).map_err(|error| error.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+}
+
+pub fn delete_model_conversation(connection: &Connection, conversation_id: &str) -> Result<(), String> {
+    let affected = connection.execute("DELETE FROM model_conversations WHERE id=?", [conversation_id])
+        .map_err(|error| error.to_string())?;
+    if affected == 0 {
+        return Err("对话记录不存在或已经删除".into());
+    }
+    Ok(())
+}
+
+pub fn clear_model_conversations(connection: &Connection) -> Result<(), String> {
+    connection.execute("DELETE FROM model_conversations", [])
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 pub fn save_model_profile(connection: &mut Connection, input: SaveModelProfileInput) -> Result<ModelProfile, String> {
     if input.name.trim().is_empty() { return Err("模型档案名称不能为空".into()); }
     let id = input.id.unwrap_or_else(|| new_id("model"));
@@ -882,7 +968,16 @@ pub fn settings_for_profile(connection: &Connection, profile_id: Option<&str>, s
             Err(error) => return Err(format!("读取模型凭据失败：{}",error)),
         }
     };
-    Ok(StoredModelSettings { profile_id: id, base_url, model, provider_name, adapter_mode, request_interval_ms, api_key })
+    Ok(StoredModelSettings {
+        profile_id: id,
+        base_url,
+        model,
+        provider_name,
+        adapter_mode,
+        request_interval_ms,
+        api_key,
+        conversation_db_path: settings_path.parent().map(|parent| parent.join("qinglong-story.db")),
+    })
 }
 
 pub fn settings_for_skill(connection: &Connection, slug: &str, settings_path: &PathBuf) -> Result<(StoredModelSettings, String, String), String> {

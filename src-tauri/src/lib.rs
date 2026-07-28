@@ -129,6 +129,65 @@ fn save_model_profile(state: State<'_, AppState>, input: SaveModelProfileInput) 
 }
 
 #[tauri::command]
+fn open_official_url(url: String) -> Result<(), String> {
+    let url = url.trim();
+    if !matches!(
+        url,
+        "https://chat.deepseek.com/"
+            | "https://chatglm.cn/main/alltoolsdetail?lang=zh"
+    ) {
+        return Err("不允许打开未登记的外部地址".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|error| format!("无法打开系统浏览器：{error}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map_err(|error| format!("无法打开系统浏览器：{error}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map_err(|error| format!("无法打开系统浏览器：{error}"))?;
+        return Ok(());
+    }
+    #[allow(unreachable_code)]
+    Err("当前系统暂不支持打开外部链接".into())
+}
+
+#[tauri::command]
+fn list_model_conversations(state: State<'_, AppState>) -> Result<Vec<ModelConversation>, String> {
+    let connection = state.db.lock().map_err(|_| locked())?;
+    db::list_model_conversations(&connection, 500)
+}
+
+#[tauri::command]
+fn delete_model_conversation(state: State<'_, AppState>, conversation_id: String) -> Result<(), String> {
+    let connection = state.db.lock().map_err(|_| locked())?;
+    db::delete_model_conversation(&connection, &conversation_id)
+}
+
+#[tauri::command]
+fn clear_model_conversations(state: State<'_, AppState>) -> Result<(), String> {
+    let connection = state.db.lock().map_err(|_| locked())?;
+    db::clear_model_conversations(&connection)
+}
+
+#[tauri::command]
 fn get_model_settings(state: State<'_, AppState>) -> Result<ModelSettings, String> {
     let settings = db::read_settings(&state.settings_path)?;
     let has_api_key = !settings.api_key.is_empty();
@@ -160,6 +219,7 @@ fn save_model_settings(state: State<'_, AppState>, settings: ModelSettings) -> R
           provider_name: if adapter_mode == "deepseek_web" && settings.provider_name.trim().is_empty() { "DeepSeek 网页反代".into() } else if adapter_mode == "zhipu_web" && settings.provider_name.trim().is_empty() { "智谱清言网页反代".into() } else { settings.provider_name.trim().to_string() },
           adapter_mode: adapter_mode.into(),
           request_interval_ms: settings.request_interval_ms.clamp(0, 300_000),
+          conversation_db_path: current.conversation_db_path.clone(),
         api_key: settings.api_key.filter(|value| !value.trim().is_empty()).map(|value| db::normalize_bearer_token(&value)).unwrap_or(current.api_key),
     };
     db::write_settings(&state.settings_path, &stored)?;
@@ -335,7 +395,9 @@ pub fn run() {
             assist_premise,
             update_chapter, list_chapter_revisions, restore_chapter_revision, reanalyze_chapter, deslop_chapter,
             delete_entity, list_trash, restore_trash_item, permanently_delete_trash_item, empty_trash,
-            list_model_profiles, save_model_profile, get_model_settings, save_model_settings,
+            list_model_profiles, save_model_profile, list_model_conversations, delete_model_conversation, clear_model_conversations,
+            open_official_url,
+            get_model_settings, save_model_settings,
             list_skills, list_skill_versions, save_skill_draft, publish_skill_version, activate_skill_version, set_skill_enabled, check_skill_updates,
             create_scan_job, list_scan_jobs, get_scan_bundle, scan::run_scan_job, scan::cancel_scan_job, attach_scan_report,
             browser::get_browser_status, browser::launch_scan_browser, export_novel

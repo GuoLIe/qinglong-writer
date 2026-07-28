@@ -1,5 +1,5 @@
 import type {
-  BrowserSessionStatus, ChapterRevision, CreateProjectInput, CreateScanJobInput, EngineInfo, ModelProfile,
+  BrowserSessionStatus, ChapterRevision, CreateProjectInput, CreateScanJobInput, EngineInfo, ModelConversation, ModelProfile,
   PremiseAssistInput, PremiseAssistResponse, ProjectBundle, SaveModelProfileInput, SaveSkillDraftInput, ScanBundle, ScanJob, SkillDefinition,
   DeslopChapterInput, SkillUpdateResult, SkillVersion, StoryProject, TrashItem, UpdateChapterInput,
 } from "./types";
@@ -30,6 +30,10 @@ export const api = {
   emptyTrash: () => invoke<void>("empty_trash"),
   modelProfiles: () => invoke<ModelProfile[]>("list_model_profiles"),
   saveModelProfile: (input: SaveModelProfileInput) => invoke<ModelProfile>("save_model_profile", { input }),
+  conversations: () => invoke<ModelConversation[]>("list_model_conversations"),
+  deleteConversation: (conversationId: string) => invoke<void>("delete_model_conversation", { conversationId }),
+  clearConversations: () => invoke<void>("clear_model_conversations"),
+  openOfficialUrl: (url: string) => invoke<void>("open_official_url", { url }),
   skills: () => invoke<SkillDefinition[]>("list_skills"),
   skillVersions: (skillId: string) => invoke<SkillVersion[]>("list_skill_versions", { skillId }),
   saveSkillDraft: (input: SaveSkillDraftInput) => invoke<SkillVersion>("save_skill_draft", { input }),

@@ -33,6 +33,7 @@ export interface DeslopChapterInput { chapterId: string; instruction?: string; }
 export interface ChapterRevision { id: string; chapterId: string; version: number; title: string; outline: string; content: string; summary: string; wordCount: number; reviewScore: number; source: string; createdAt: string; }
 
 export interface TrashItem { id: string; entityType: string; entityId: string; parentId: string | null; displayName: string; deletedAt: string; }
+export interface ModelConversation { id: string; profileId: string; providerName: string; model: string; adapterMode: string; requestText: string; responseText: string; status: string; errorMessage: string; tokens: number; durationMs: number; createdAt: string; }
 export interface ModelProfile { id: string; name: string; baseUrl: string; model: string; providerName: string; adapterMode: ModelAdapterMode; hasApiKey: boolean; isDefault: boolean; requestIntervalMs: number; createdAt: string; updatedAt: string; }
 export interface SaveModelProfileInput { id?: string; name: string; baseUrl: string; model: string; providerName: string; adapterMode: ModelAdapterMode; apiKey?: string; isDefault: boolean; requestIntervalMs: number; }
 

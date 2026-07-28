@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -236,6 +237,23 @@ pub struct TrashItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ModelConversation {
+    pub id: String,
+    pub profile_id: String,
+    pub provider_name: String,
+    pub model: String,
+    pub adapter_mode: String,
+    pub request_text: String,
+    pub response_text: String,
+    pub status: String,
+    pub error_message: String,
+    pub tokens: i64,
+    pub duration_ms: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ModelProfile {
     pub id: String,
     pub name: String,
@@ -425,6 +443,8 @@ pub struct StoredModelSettings {
     pub request_interval_ms: i64,
     #[serde(default, skip_serializing)]
     pub api_key: String,
+    #[serde(skip)]
+    pub conversation_db_path: Option<PathBuf>,
 }
 
 impl Default for StoredModelSettings {
@@ -437,6 +457,7 @@ impl Default for StoredModelSettings {
             adapter_mode: default_adapter_mode(),
             request_interval_ms: 0,
             api_key: String::new(),
+            conversation_db_path: None,
         }
     }
 }
@@ -497,6 +518,7 @@ mod tests {
             adapter_mode: "openai".into(),
             request_interval_ms: 3_000,
             api_key: "must-not-appear".into(),
+            conversation_db_path: None,
         };
         let serialized = serde_json::to_string(&settings).expect("serialize settings");
         assert!(!serialized.contains("must-not-appear"));

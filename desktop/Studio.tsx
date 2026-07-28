@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { api } from "./bridge";
 import type {
-  BrowserSessionStatus, Chapter, ChapterRevision, CreateProjectInput, CreateScanJobInput, ModelProfile,
+  BrowserSessionStatus, Chapter, ChapterRevision, CreateProjectInput, CreateScanJobInput, ModelConversation, ModelProfile,
   PremiseChatMessage, ProjectBundle, ProjectKind, SaveModelProfileInput, ScanBundle, ScanJob, SkillDefinition, SkillVersion,
   StoryProject, TrashItem, UpdateChapterInput,
 } from "./types";
 
-type Workspace = "project" | "scan" | "skills" | "trash" | "models";
+type Workspace = "project" | "scan" | "skills" | "trash" | "models" | "conversations";
 type ProjectView = "overview" | "chapters" | "memory" | "review";
 
 const stageNames: Record<string, string> = {
@@ -70,6 +70,7 @@ export function Studio() {
   const [profiles, setProfiles] = useState<ModelProfile[]>([]);
   const [profileForm, setProfileForm] = useState<SaveModelProfileInput>(initialProfile);
   const [trash, setTrash] = useState<TrashItem[]>([]);
+  const [conversations, setConversations] = useState<ModelConversation[]>([]);
 
   const notify = (value: string) => { setMessage(value); window.setTimeout(() => setMessage(""), 4000); };
   const fail = (reason: unknown) => setError(errorText(reason));
@@ -85,6 +86,19 @@ export function Studio() {
   useEffect(() => {
     void loadProjects().catch(fail).finally(() => setLoading(false));
     return () => { if (autoTimer.current) clearTimeout(autoTimer.current); };
+  }, []);
+
+  useEffect(() => {
+    const handleOfficialLink = (event: MouseEvent) => {
+      const anchor = (event.target as HTMLElement | null)?.closest<HTMLAnchorElement>("a.official-link");
+      if (!anchor) return;
+      const url = anchor.href;
+      if (!["https://chat.deepseek.com/", "https://chatglm.cn/main/alltoolsdetail?lang=zh"].includes(url)) return;
+      event.preventDefault();
+      void api.openOfficialUrl(url).catch(fail);
+    };
+    document.addEventListener("click", handleOfficialLink);
+    return () => document.removeEventListener("click", handleOfficialLink);
   }, []);
 
   const selectProject = async (projectId: string) => {
@@ -220,6 +234,7 @@ export function Studio() {
       if (next === "models") {
         setProfiles(await api.modelProfiles());
       }
+      if (next === "conversations") setConversations(await api.conversations());
     } catch (reason) { fail(reason); }
   };
 
@@ -279,6 +294,7 @@ export function Studio() {
         <button className={workspace === "scan" ? "active" : ""} onClick={() => void openWorkspace("scan")}>⌕ 扫榜研究</button>
         <button className={workspace === "skills" ? "active" : ""} onClick={() => void openWorkspace("skills")}>◇ Skill 管理</button>
         <button className={workspace === "models" ? "active" : ""} onClick={() => void openWorkspace("models")}>◎ 模型档案</button>
+        <button className={workspace === "conversations" ? "active" : ""} onClick={() => void openWorkspace("conversations")}>▤ 对话记录</button>
         <button className={workspace === "trash" ? "active" : ""} onClick={() => void openWorkspace("trash")}>♲ 回收站</button>
       </nav>
       <div className="project-list-title">小说项目 <span>{projects.length}</span></div>
@@ -289,7 +305,7 @@ export function Studio() {
     <main className="workspace">
       {error && <div className="alert error"><span>{error}</span><button onClick={() => setError("")}>×</button></div>}
       {message && <div className="toast">{message}</div>}
-      {loading ? <div className="empty-state"><div className="spinner"></div><p>正在读取本地创作库…</p></div> : workspace === "project" ? renderProject() : workspace === "scan" ? renderScans() : workspace === "skills" ? renderSkills() : workspace === "models" ? renderModels() : renderTrash()}
+      {loading ? <div className="empty-state"><div className="spinner"></div><p>正在读取本地创作库…</p></div> : workspace === "project" ? renderProject() : workspace === "scan" ? renderScans() : workspace === "skills" ? renderSkills() : workspace === "models" ? renderModels() : workspace === "conversations" ? renderConversations() : renderTrash()}
     </main>
 
     {createKind && <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && setCreateKind(null)}><form className="modal create-modal" onSubmit={submitProject}><header><div><span className="eyebrow">NEW {createKind === "short" ? "SHORT" : "LONG"} STORY</span><h2>建立{createKind === "short" ? "短篇" : "长篇"}小说项目</h2></div><button type="button" className="icon-button" onClick={() => setCreateKind(null)}>×</button></header><div className="form-grid">
@@ -340,11 +356,39 @@ export function Studio() {
     return <><header className="topbar"><div><span className="eyebrow">SKILL REGISTRY</span><h1>Skill 管理</h1><p>13 个上游 Skill · 草稿/发布/激活 · 手动检查 GitHub 更新</p></div><div className="top-actions"><button className="ghost" onClick={() => void api.checkSkillUpdates().then((result) => { notify(result.message); return refreshSkills(); }).catch(fail)}>检查上游更新</button><button className="primary" disabled={!editingVersion} onClick={createSkillDraft}>基于当前版本新建草稿</button></div></header><div className="content-area skill-layout"><aside className="skill-catalog">{skills.map((skill) => <button className={selectedSkill?.id === skill.id ? "selected" : ""} key={skill.id} onClick={() => void selectSkill(skill)}><i className={skill.enabled ? "on" : "off"}></i><span><b>{skill.name}</b><small>{skill.slug} · {skill.category}</small></span>{skill.executable && <em>可执行</em>}</button>)}</aside><section className="skill-editor">{selectedSkill && editingVersion ? <><div className="skill-head"><div><span className="eyebrow">{selectedSkill.slug}</span><h2>{selectedSkill.name}</h2><p>{selectedSkill.description}</p></div><label className="switch"><input type="checkbox" checked={selectedSkill.enabled} onChange={(e) => void api.enableSkill(selectedSkill.id, e.target.checked).then(() => refreshSkills(selectedSkill.id)).catch(fail)}/><span></span>{selectedSkill.enabled ? "已启用" : "已停用"}</label></div><div className="version-strip">{skillVersions.map((version) => <button className={editingVersion.id === version.id ? "selected" : ""} key={version.id} onClick={() => setEditingVersion(version)}><b>{version.version}</b><small>{version.source} · {version.status}</small>{selectedSkill.activeVersionId === version.id && <em>活动</em>}</button>)}</div><div className="skill-meta"><label>绑定模型<select value={editingVersion.modelProfileId || ""} disabled={editingVersion.source === "builtin"} onChange={(e) => setEditingVersion({ ...editingVersion, modelProfileId: e.target.value || null })}><option value="">默认模型</option>{profiles.map((profile) => <option value={profile.id} key={profile.id}>{profile.name}</option>)}</select></label><label>变更说明<input value={editingVersion.changelog} disabled={editingVersion.source === "builtin" || editingVersion.status === "published"} onChange={(e) => setEditingVersion({ ...editingVersion, changelog: e.target.value })}/></label></div><label className="editor-label">Markdown 指令<textarea className="skill-markdown" value={editingVersion.markdown} readOnly={editingVersion.source === "builtin" || editingVersion.status === "published"} onChange={(e) => setEditingVersion({ ...editingVersion, markdown: e.target.value })}/></label><details><summary>高级参数（JSON）</summary><div className="form-grid"><label>参数 JSON<textarea rows={5} value={editingVersion.parametersJson} readOnly={editingVersion.source === "builtin" || editingVersion.status === "published"} onChange={(e) => setEditingVersion({ ...editingVersion, parametersJson: e.target.value })}/></label><label>参考资料 JSON<textarea rows={5} value={editingVersion.referencesJson} readOnly={editingVersion.source === "builtin" || editingVersion.status === "published"} onChange={(e) => setEditingVersion({ ...editingVersion, referencesJson: e.target.value })}/></label></div></details><footer className="editor-actions">{editingVersion.id && editingVersion.status === "published" && selectedSkill.activeVersionId !== editingVersion.id && <button onClick={() => void api.activateSkill(selectedSkill.id, editingVersion.id).then(() => refreshSkills(selectedSkill.id)).catch(fail)}>激活此版本</button>}{editingVersion.source !== "builtin" && editingVersion.id && selectedSkill.activeVersionId !== editingVersion.id && <button className="danger-ghost" onClick={() => void removeEntity("skill_version", editingVersion.id, `${selectedSkill.name} ${editingVersion.version}`)}>删除版本</button>}{editingVersion.status === "draft" && <><button className="primary" onClick={() => void saveSkill()}>保存草稿</button>{editingVersion.id && <button className="primary accent" onClick={() => void publishSkill()}>发布并激活</button>}</>}</footer></> : <div className="empty-state"><h2>选择一个 Skill</h2></div>}</section></div></>;
   }
 
+  function renderTokenGuide(adapterMode: SaveModelProfileInput["adapterMode"]) {
+    const isDeepSeek = adapterMode === "deepseek_web";
+    const officialUrl = isDeepSeek ? "https://chat.deepseek.com/" : "https://chatglm.cn/main/alltoolsdetail?lang=zh";
+    const requestKeyword = isDeepSeek ? "chat/completion" : "assistant/stream";
+    const endpoint = isDeepSeek ? "/api/v0/chat/completion" : "/chatglm/backend-api/assistant/stream";
+    return <details className="token-guide">
+      <summary>如何获取 Bearer 令牌（操作手册）</summary>
+      <div>
+        <ol>
+          <li>点击上方官网链接，在浏览器中登录你本人的账号。</li>
+          <li>按 <kbd>F12</kbd>（部分电脑需要 <kbd>Fn</kbd> + <kbd>F12</kbd>）打开开发者工具，选择“网络 / Network”。</li>
+          <li>在筛选框输入 <code>{requestKeyword}</code>，然后回到网页发送一条简短测试消息。</li>
+          <li>选中地址包含 <code>{endpoint}</code> 的请求，打开“标头 / Headers”。</li>
+          <li>在“请求标头 / Request Headers”中找到 <code>Authorization: Bearer …</code>，只复制 <code>Bearer</code> 后面的完整内容。</li>
+          <li>回到本页面，把内容粘贴到“Bearer 令牌”，保存档案并设为默认模型。</li>
+        </ol>
+        <p>如果没有找到请求，请确认 Network 录制按钮为红色、清空筛选后重新发送消息，或刷新官网再试。</p>
+        <div className="token-security">令牌等同于登录凭据：仅使用本人账号，不要截图、发给他人或粘贴到聊天窗口。令牌过期后需要重新登录并按上述步骤获取。</div>
+        <a className="official-link" href={officialUrl} target="_blank" rel="noreferrer">打开官网重新登录：{officialUrl} ↗</a>
+      </div>
+    </details>;
+  }
+
   function renderModels() {
     return <><header className="topbar"><div><span className="eyebrow">MODEL PROFILES</span><h1>模型档案</h1><p>普通档案调用 OpenAI 兼容接口；选择 DeepSeek 或智谱清言网页反代后只需填写 Bearer 令牌，连接参数会自动设置。</p></div></header><div className="content-area model-layout">
       <section className="profile-list">{profiles.map((profile) => { const isDeepSeekWeb = profile.adapterMode === "deepseek_web"; const isZhipuWeb = profile.adapterMode === "zhipu_web"; return <article key={profile.id}><div><span className={`status-dot ${profile.hasApiKey ? "connected" : ""}`}></span><div><h3>{profile.name} {profile.isDefault && <em>默认</em>}</h3><p>{profile.providerName} · {profile.model || "演示引擎"}</p><small>{isDeepSeekWeb ? "DeepSeek 网页反代 · Bearer 令牌" : isZhipuWeb ? "智谱清言网页反代 · Bearer 令牌" : profile.baseUrl}</small><small>调用间隔：{profile.requestIntervalMs ? `${profile.requestIntervalMs / 1000} 秒` : "不限制"}</small></div></div><div><button onClick={() => setProfileForm({ id: profile.id, name: profile.name, baseUrl: profile.baseUrl, model: profile.model, providerName: profile.providerName, adapterMode: profile.adapterMode || "openai", apiKey: "", isDefault: profile.isDefault, requestIntervalMs: profile.requestIntervalMs })}>编辑</button><button className="danger-link" onClick={() => void removeEntity("model_profile", profile.id, profile.name)}>删除</button></div></article>; })}</section>
-      <form className="profile-form" onSubmit={saveProfile}><span className="eyebrow">{profileForm.id ? "EDIT PROFILE" : "NEW PROFILE"}</span><h2>{profileForm.id ? "编辑模型档案" : "添加模型档案"}</h2><label>档案名称<input value={profileForm.name} onChange={(e) => setProfileForm({ ...profileForm, name: e.target.value })}/></label><label>连接方式<select value={profileForm.adapterMode} onChange={(e) => { const adapterMode = e.target.value as SaveModelProfileInput["adapterMode"]; const isDeepSeekWeb = adapterMode === "deepseek_web"; const isZhipuWeb = adapterMode === "zhipu_web"; setProfileForm({ ...profileForm, adapterMode, baseUrl: isDeepSeekWeb ? "https://chat.deepseek.com/api/v0" : isZhipuWeb ? "https://chatglm.cn/chatglm/backend-api" : profileForm.baseUrl, model: isDeepSeekWeb ? "deepseek-web" : isZhipuWeb ? "chatglm" : profileForm.model, providerName: isDeepSeekWeb ? "DeepSeek 网页反代" : isZhipuWeb ? "智谱清言网页反代" : profileForm.providerName }); }}><option value="openai">OpenAI 兼容接口</option><option value="deepseek_web">DeepSeek 网页反代（Bearer）</option><option value="zhipu_web">智谱清言网页反代（Bearer）</option></select></label>{profileForm.adapterMode === "deepseek_web" ? <div className="field-help proxy-warning">只需填写你本人 DeepSeek 网页账号的 Bearer 令牌。系统会调用 DeepSeek 网页协议并保留其会话额度；不会绕过验证码、风控或账户限制。</div> : profileForm.adapterMode === "zhipu_web" ? <div className="field-help proxy-warning">只需填写你本人智谱清言网页账号的 chatglm_refresh_token（Bearer 令牌）。系统会调用网页流式接口；网页协议可能变化，请仅用于你本人账号并遵守服务协议。</div> : <><label>服务名称<input value={profileForm.providerName} onChange={(e) => setProfileForm({ ...profileForm, providerName: e.target.value })}/></label><label>Base URL<input value={profileForm.baseUrl} onChange={(e) => setProfileForm({ ...profileForm, baseUrl: e.target.value })}/><small className="field-help">例如 https://api.openai.com/v1；接口需要兼容 /chat/completions。</small></label><label>模型 ID<input value={profileForm.model} onChange={(e) => setProfileForm({ ...profileForm, model: e.target.value })} placeholder="例如 gpt-4o-mini"/></label></>}<label>Bearer 令牌<input type="password" value={profileForm.apiKey || ""} onChange={(e) => setProfileForm({ ...profileForm, apiKey: e.target.value })} placeholder={profileForm.id ? "留空则保留原值" : "仅存入 Windows 凭据库"}/></label><label>调用间隔（秒）<input type="number" min={0} max={300} step={0.5} value={profileForm.requestIntervalMs / 1000} onChange={(e) => setProfileForm({ ...profileForm, requestIntervalMs: Math.min(300000, Math.max(0, Math.round(Number(e.target.value || 0) * 1000))) })}/><small className="field-help">0 表示不限制；网页端额度和服务限制仍然有效。</small></label><label className="check"><input type="checkbox" checked={profileForm.isDefault} onChange={(e) => setProfileForm({ ...profileForm, isDefault: e.target.checked })}/>设为默认模型</label><div><button type="button" className="ghost" onClick={() => setProfileForm(initialProfile)}>清空</button><button className="primary" disabled={busy}>保存档案</button></div></form>
+      <form className="profile-form" onSubmit={saveProfile}><span className="eyebrow">{profileForm.id ? "EDIT PROFILE" : "NEW PROFILE"}</span><h2>{profileForm.id ? "编辑模型档案" : "添加模型档案"}</h2><label>档案名称<input value={profileForm.name} onChange={(e) => setProfileForm({ ...profileForm, name: e.target.value })}/></label><label>连接方式<select value={profileForm.adapterMode} onChange={(e) => { const adapterMode = e.target.value as SaveModelProfileInput["adapterMode"]; const isDeepSeekWeb = adapterMode === "deepseek_web"; const isZhipuWeb = adapterMode === "zhipu_web"; setProfileForm({ ...profileForm, adapterMode, baseUrl: isDeepSeekWeb ? "https://chat.deepseek.com/api/v0" : isZhipuWeb ? "https://chatglm.cn/chatglm/backend-api" : profileForm.baseUrl, model: isDeepSeekWeb ? "deepseek-web" : isZhipuWeb ? "chatglm" : profileForm.model, providerName: isDeepSeekWeb ? "DeepSeek 网页反代" : isZhipuWeb ? "智谱清言网页反代" : profileForm.providerName }); }}><option value="openai">OpenAI 兼容接口</option><option value="deepseek_web">DeepSeek 网页反代（Bearer）</option><option value="zhipu_web">智谱清言网页反代（Bearer）</option></select></label>{profileForm.adapterMode === "deepseek_web" ? <div className="field-help proxy-warning">只需填写你本人 DeepSeek 网页账号的 Bearer 令牌。系统会调用 DeepSeek 网页协议并保留其会话额度；不会绕过验证码、风控或账户限制。<a className="official-link" href="https://chat.deepseek.com/" target="_blank" rel="noreferrer">DeepSeek 官网：https://chat.deepseek.com/ ↗</a></div> : profileForm.adapterMode === "zhipu_web" ? <div className="field-help proxy-warning">只需填写你本人智谱清言网页账号的 chatglm_refresh_token（Bearer 令牌）。系统会调用网页流式接口；网页协议可能变化，请仅用于你本人账号并遵守服务协议。<a className="official-link" href="https://chatglm.cn/main/alltoolsdetail?lang=zh" target="_blank" rel="noreferrer">智谱清言官网：https://chatglm.cn/main/alltoolsdetail?lang=zh ↗</a></div> : <><label>服务名称<input value={profileForm.providerName} onChange={(e) => setProfileForm({ ...profileForm, providerName: e.target.value })}/></label><label>Base URL<input value={profileForm.baseUrl} onChange={(e) => setProfileForm({ ...profileForm, baseUrl: e.target.value })}/><small className="field-help">例如 https://api.openai.com/v1；接口需要兼容 /chat/completions。</small></label><label>模型 ID<input value={profileForm.model} onChange={(e) => setProfileForm({ ...profileForm, model: e.target.value })} placeholder="例如 gpt-4o-mini"/></label></>}{["deepseek_web", "zhipu_web"].includes(profileForm.adapterMode) && renderTokenGuide(profileForm.adapterMode)}<label>Bearer 令牌<input type="password" value={profileForm.apiKey || ""} onChange={(e) => setProfileForm({ ...profileForm, apiKey: e.target.value })} placeholder={profileForm.id ? "留空则保留原值" : "仅存入 Windows 凭据库"}/></label><label>调用间隔（秒）<input type="number" min={0} max={300} step={0.5} value={profileForm.requestIntervalMs / 1000} onChange={(e) => setProfileForm({ ...profileForm, requestIntervalMs: Math.min(300000, Math.max(0, Math.round(Number(e.target.value || 0) * 1000))) })}/><small className="field-help">0 表示不限制；网页端额度和服务限制仍然有效。</small></label><label className="check"><input type="checkbox" checked={profileForm.isDefault} onChange={(e) => setProfileForm({ ...profileForm, isDefault: e.target.checked })}/>设为默认模型</label><div><button type="button" className="ghost" onClick={() => setProfileForm(initialProfile)}>清空</button><button className="primary" disabled={busy}>保存档案</button></div></form>
     </div></>;
+  }
+
+  function renderConversations() {
+    const statusLabel: Record<string, string> = { success: "成功", error: "失败", skipped: "跳过" };
+    return <><header className="topbar"><div><span className="eyebrow">MODEL CONVERSATIONS</span><h1>大模型对话记录</h1><p>所有模型请求和回复都保存在本机 SQLite 中，不会保存 Bearer 令牌。你可以查看或删除任意记录。</p></div><button className="danger-ghost" disabled={!conversations.length} onClick={() => confirm("永久删除全部对话记录？此操作无法撤销。") && api.clearConversations().then(() => { setConversations([]); notify("全部对话记录已删除"); }).catch(fail)}>清空全部</button></header><div className="content-area"><div className="conversation-list">{conversations.map((conversation) => <article className="conversation-card" key={conversation.id}><header><div><span className={`conversation-status ${conversation.status}`}>{statusLabel[conversation.status] || conversation.status}</span><h2>{conversation.providerName || conversation.model}</h2><p>{conversation.model} · {conversation.adapterMode} · {dateLabel(conversation.createdAt)}</p></div><div className="conversation-meta"><small>{conversation.tokens ? `${conversation.tokens} tokens` : "未提供 token 统计"} · {conversation.durationMs} ms</small><button className="danger-link" onClick={() => api.deleteConversation(conversation.id).then(() => { setConversations((items) => items.filter((item) => item.id !== conversation.id)); notify("对话记录已删除"); }).catch(fail)}>删除</button></div></header><details><summary>查看请求与回复</summary><div className="conversation-columns"><section><label>请求</label><pre>{conversation.requestText}</pre></section><section><label>回复</label><pre>{conversation.responseText || conversation.errorMessage || "无返回内容"}</pre></section></div></details></article>)}{!conversations.length && <div className="empty-state"><h2>还没有对话记录</h2><p>下一次调用模型后，请求和回复会自动出现在这里。</p></div>}</div></div></>;
   }
 
   function renderTrash() {
