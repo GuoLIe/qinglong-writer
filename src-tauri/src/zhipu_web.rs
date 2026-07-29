@@ -7,7 +7,6 @@ use uuid::Uuid;
 
 const BASE_URL: &str = "https://chatglm.cn/chatglm/backend-api";
 const DEFAULT_ASSISTANT_ID: &str = "65940acff94777010aa6b796";
-const WEB_SIGN_SECRET: &str = "8a1317a7468aa3ad86e997d08f3f31cb";
 const WEB_REFERER: &str = "https://chatglm.cn/main/alltoolsdetail";
 
 #[derive(Debug)]
@@ -264,18 +263,27 @@ fn web_timestamp() -> String {
     )
 }
 
-fn web_request_headers() -> WebRequestHeaders {
+fn web_request_headers() -> Result<WebRequestHeaders, ZhipuWebError> {
+    let sign_secret = env::var("QINGLONG_ZHIPU_WEB_SIGN_SECRET")
+        .map_err(|_| ZhipuWebError::Unavailable(
+            "智谱网页签名参数未配置，请设置 QINGLONG_ZHIPU_WEB_SIGN_SECRET 环境变量".into(),
+        ))?;
+    if sign_secret.trim().is_empty() {
+        return Err(ZhipuWebError::Unavailable(
+            "智谱网页签名参数为空，请设置 QINGLONG_ZHIPU_WEB_SIGN_SECRET 环境变量".into(),
+        ));
+    }
     let timestamp = web_timestamp();
     let nonce = Uuid::new_v4().simple().to_string();
     let request_id = Uuid::new_v4().simple().to_string();
-    let sign_input = format!("{timestamp}-{nonce}-{WEB_SIGN_SECRET}");
-    WebRequestHeaders {
+    let sign_input = format!("{timestamp}-{nonce}-{sign_secret}");
+    Ok(WebRequestHeaders {
         device_id: Uuid::new_v4().simple().to_string(),
         request_id,
         timestamp,
         nonce: nonce.clone(),
         sign: format!("{:x}", md5::compute(sign_input)),
-    }
+    })
 }
 
 struct WebRequestHeaders {
@@ -294,7 +302,7 @@ async fn post_json(
     referer: &str,
     accept: &str,
 ) -> Result<(StatusCode, String), ZhipuWebError> {
-    let headers = web_request_headers();
+    let headers = web_request_headers()?;
     let response = client
         .post(endpoint)
         .bearer_auth(token)

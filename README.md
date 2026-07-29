@@ -15,6 +15,7 @@ Skill 编排和版本管理。项目只保留 Tauri 桌面端，使用 React、R
 - Skill 管理：内置管理上游项目的 13 个 Skill，可编辑草稿、发布版本、切换生效版本、停用、
   删除非内置版本，并手动从 GitHub 拉取上游内容做差异审核。
 - 多模型档案：每个 Skill 可绑定不同的 OpenAI-compatible 模型；可按档案设置 AI 调用间隔，访问令牌保存在 Windows 凭据管理器。
+- 网页模型适配：可连接用户本人有权使用的 DeepSeek 或智谱清言网页账号，在网页端允许的免费额度内生成文章，无需另购 API 额度。
 - 统一回收站：工程、章节、素材、记忆、审稿问题、运行记录、扫榜数据、模型和非内置 Skill
   版本均可删除后恢复；永久删除由用户明确执行。
 - 本地优先：工程、章节、版本、记忆、报告和运行日志存入本地 SQLite；支持 TXT 正文导出。
@@ -40,7 +41,7 @@ npm run dev
 ## 模型与 Skill 设置
 
 在“模型”页面建立一个或多个模型档案，普通档案填写 OpenAI-compatible 接口地址和模型 ID；
-也可以选择“DeepSeek 网页反代”，此时只填写 Bearer 令牌，系统会自动使用 DeepSeek 网页接口。
+也可以选择 DeepSeek 或智谱清言网页反代，此时填写本人账号的 Bearer 令牌，系统会自动使用对应网页接口。
 在“Skills”页面为具体 Skill 选择模型档案。调用间隔范围为
 0～300 秒，0 表示不限制，新建档案默认 3 秒。该间隔对写作、章节重分析和扫榜报告等所有
 使用该档案的 AI 请求生效。未配置模型时，
@@ -49,7 +50,7 @@ npm run dev
 普通接口需要兼容 `POST /chat/completions`，并使用 Bearer 令牌认证。DeepSeek 网页反代档案会自动
 填入 `https://chat.deepseek.com/api/v0` 和 `deepseek-web`，不需要手动填写 Base URL 或模型 ID。
 
-网页 Bearer 令牌必须来自用户本人有权使用的 DeepSeek 网页账号；网页端的额度、登录状态和服务规则
+网页 Bearer 令牌必须来自用户本人有权使用的网页账号；网页端的额度、登录状态和服务规则
 仍然有效。非敏感配置和小说数据只保存在当前 Windows 用户的应用数据目录中，访问令牌单独保存在
 Windows 凭据管理器，不经过 Web 后端。
 
@@ -69,6 +70,12 @@ PoW 和 SSE 协议，再将最终文本交给现有 JSON 解析流程，不需�
 
 调用间隔可以降低请求过快导致的 HTTP 429 概率，但不能恢复已经耗尽的模型账户额度。
 出现 `exceeded your current quota` 或 `billing details` 时，需要检查模型服务商的套餐、余额和账单。
+
+### 智谱清言网页反代
+
+智谱清言适配器同样使用用户本人账号的 Bearer 令牌。为避免在公开源码中内置网页协议签名值，
+启动应用前还需由维护者在本机设置 `QINGLONG_ZHIPU_WEB_SIGN_SECRET` 环境变量。该值不会写入
+源码或版本库。网页协议可能发生变化，使用时仍须遵守智谱清言的服务条款、额度和风控要求。
 
 “检查上游更新”只会创建待审核草稿，不会自动覆盖当前生效版本。
 
@@ -99,7 +106,7 @@ src-tauri/target/release/bundle/nsis/
 本项目基于 [worldwonderer/oh-story-claudecode](https://github.com/worldwonderer/oh-story-claudecode)
 的写作流程和 Skill 体系开发。许可证和归因见 `THIRD_PARTY_NOTICES.md`。
 
-## 开发交接
+## 隐私与公开仓库
 
-完整的软件设计、功能实现、数据结构、构建流程、已知限制和后续建议见
-[HANDOFF.md](HANDOFF.md)。
+本仓库不包含本地数据库、账号令牌、密码、业务截图、宣传视频、运行日志或软著申请材料。
+这些内容由 `.gitignore` 排除；提交前仍应使用虚构数据检查截图和录屏。
