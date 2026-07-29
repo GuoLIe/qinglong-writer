@@ -55,6 +55,58 @@ async fn assist_premise(state: State<'_, AppState>, input: PremiseAssistInput) -
 }
 
 #[tauri::command]
+fn list_free_sessions(state: State<'_, AppState>) -> Result<Vec<FreeSession>, String> {
+    let connection = state.db.lock().map_err(|_| locked())?;
+    db::list_free_sessions(&connection)
+}
+
+#[tauri::command]
+fn create_free_session(state: State<'_, AppState>, input: CreateFreeSessionInput) -> Result<FreeSessionBundle, String> {
+    let connection = state.db.lock().map_err(|_| locked())?;
+    db::create_free_session(&connection, input)
+}
+
+#[tauri::command]
+fn get_free_session(state: State<'_, AppState>, session_id: String) -> Result<FreeSessionBundle, String> {
+    let connection = state.db.lock().map_err(|_| locked())?;
+    db::get_free_session(&connection, &session_id)
+}
+
+#[tauri::command]
+fn update_free_session(state: State<'_, AppState>, session_id: String, input: UpdateFreeSessionInput) -> Result<FreeSession, String> {
+    let connection = state.db.lock().map_err(|_| locked())?;
+    db::update_free_session(&connection, &session_id, input)
+}
+
+#[tauri::command]
+async fn send_free_message(state: State<'_, AppState>, input: FreeChatInput) -> Result<FreeSessionBundle, String> {
+    engine::free_chat(state, input).await
+}
+
+#[tauri::command]
+async fn create_project_from_free_session(state: State<'_, AppState>, session_id: String, kind: String) -> Result<ProjectBundle, String> {
+    engine::create_project_from_free_session(state, session_id, kind).await
+}
+
+#[tauri::command]
+fn delete_free_session(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
+    let connection = state.db.lock().map_err(|_| locked())?;
+    db::delete_free_session(&connection, &session_id)
+}
+
+#[tauri::command]
+fn delete_free_message(state: State<'_, AppState>, message_id: String) -> Result<(), String> {
+    let connection = state.db.lock().map_err(|_| locked())?;
+    db::delete_free_message(&connection, &message_id)
+}
+
+#[tauri::command]
+fn save_free_message_as_artifact(state: State<'_, AppState>, input: SaveFreeMessageInput) -> Result<(), String> {
+    let connection = state.db.lock().map_err(|_| locked())?;
+    db::save_free_message_as_artifact(&connection, input)
+}
+
+#[tauri::command]
 fn update_chapter(state: State<'_, AppState>, chapter_id: String, input: UpdateChapterInput) -> Result<ProjectBundle, String> {
     let settings = db::read_settings(&state.settings_path)?;
     let mut connection = state.db.lock().map_err(|_| locked())?;
@@ -84,6 +136,11 @@ async fn reanalyze_chapter(state: State<'_, AppState>, chapter_id: String) -> Re
 #[tauri::command]
 async fn deslop_chapter(state: State<'_, AppState>, input: DeslopChapterInput) -> Result<ProjectBundle, String> {
     engine::deslop_chapter(state, input).await
+}
+
+#[tauri::command]
+async fn assist_chapter(state: State<'_, AppState>, input: ChapterAssistInput) -> Result<ChapterAssistResponse, String> {
+    engine::assist_chapter(state, input).await
 }
 
 #[tauri::command]
@@ -382,6 +439,20 @@ fn export_novel(state: State<'_, AppState>, project_id: String) -> Result<Option
     Ok(Some(path.to_string_lossy().to_string()))
 }
 
+#[tauri::command]
+fn export_free_session(state: State<'_, AppState>, session_id: String) -> Result<Option<String>, String> {
+    let (title, content) = {
+        let connection = state.db.lock().map_err(|_| locked())?;
+        db::free_session_export(&connection, &session_id)?
+    };
+    let file_name = format!("{}.md", safe_file_name(&title));
+    let Some(path) = rfd::FileDialog::new().set_title("导出自由创作会话").set_file_name(&file_name).add_filter("Markdown 文件", &["md"]).save_file() else {
+        return Ok(None);
+    };
+    fs::write(&path, content).map_err(|error| format!("写入导出文件失败：{}", error))?;
+    Ok(Some(path.to_string_lossy().to_string()))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -393,14 +464,17 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
         list_projects, get_project_bundle, create_project, update_project_status, generate_next_step,
             assist_premise,
-            update_chapter, list_chapter_revisions, restore_chapter_revision, reanalyze_chapter, deslop_chapter,
+            list_free_sessions, create_free_session, get_free_session, update_free_session, send_free_message,
+            create_project_from_free_session,
+            delete_free_session, delete_free_message, save_free_message_as_artifact,
+            update_chapter, list_chapter_revisions, restore_chapter_revision, reanalyze_chapter, deslop_chapter, assist_chapter,
             delete_entity, list_trash, restore_trash_item, permanently_delete_trash_item, empty_trash,
             list_model_profiles, save_model_profile, list_model_conversations, delete_model_conversation, clear_model_conversations,
             open_official_url,
             get_model_settings, save_model_settings,
             list_skills, list_skill_versions, save_skill_draft, publish_skill_version, activate_skill_version, set_skill_enabled, check_skill_updates,
             create_scan_job, list_scan_jobs, get_scan_bundle, scan::run_scan_job, scan::cancel_scan_job, attach_scan_report,
-            browser::get_browser_status, browser::launch_scan_browser, export_novel
+            browser::get_browser_status, browser::launch_scan_browser, export_novel, export_free_session
         ])
         .run(tauri::generate_context!())
         .expect("青龙小说助手启动失败");

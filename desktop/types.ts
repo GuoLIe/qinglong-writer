@@ -30,10 +30,20 @@ export interface PremiseAssistInput {
 export interface PremiseAssistResponse { premise: string; alternatives: string[]; reply: string; }
 export interface UpdateChapterInput { title: string; outline: string; content: string; summary: string; }
 export interface DeslopChapterInput { chapterId: string; instruction?: string; }
+export interface ChapterAssistMessage { role: "user" | "assistant"; content: string; }
+export interface ChapterAssistInput { chapterId: string; instruction: string; action: "consult" | "rewrite"; title: string; outline: string; content: string; summary: string; history: ChapterAssistMessage[]; modelProfileId?: string | null; }
+export interface ChapterAssistResponse { reply: string; proposedTitle: string | null; proposedOutline: string | null; proposedContent: string | null; proposedSummary: string | null; changes: string[]; provider: string; tokens: number; }
 export interface ChapterRevision { id: string; chapterId: string; version: number; title: string; outline: string; content: string; summary: string; wordCount: number; reviewScore: number; source: string; createdAt: string; }
 
 export interface TrashItem { id: string; entityType: string; entityId: string; parentId: string | null; displayName: string; deletedAt: string; }
 export interface ModelConversation { id: string; profileId: string; providerName: string; model: string; adapterMode: string; requestText: string; responseText: string; status: string; errorMessage: string; tokens: number; durationMs: number; createdAt: string; }
+export type FreeMode = "inspiration" | "editor" | "structure";
+export type FreeContextType = "none" | "project" | "story_bible" | "master_outline" | "latest_chapter" | "custom";
+export interface FreeSession { id: string; title: string; mode: FreeMode; contextType: FreeContextType; projectId: string | null; customContext: string; modelProfileId: string | null; pinned: boolean; createdAt: string; updatedAt: string; lastMessagePreview: string; }
+export interface FreeMessage { id: string; sessionId: string; role: "user" | "assistant"; content: string; providerName: string; modelProfileId: string | null; tokens: number; createdAt: string; }
+export interface FreeSessionBundle { session: FreeSession; messages: FreeMessage[]; }
+export interface CreateFreeSessionInput { title: string; mode: FreeMode; contextType: FreeContextType; projectId?: string | null; customContext: string; modelProfileId?: string | null; }
+export interface UpdateFreeSessionInput { title: string; mode: FreeMode; contextType: FreeContextType; projectId?: string | null; customContext: string; modelProfileId?: string | null; pinned: boolean; }
 export interface ModelProfile { id: string; name: string; baseUrl: string; model: string; providerName: string; adapterMode: ModelAdapterMode; hasApiKey: boolean; isDefault: boolean; requestIntervalMs: number; createdAt: string; updatedAt: string; }
 export interface SaveModelProfileInput { id?: string; name: string; baseUrl: string; model: string; providerName: string; adapterMode: ModelAdapterMode; apiKey?: string; isDefault: boolean; requestIntervalMs: number; }
 

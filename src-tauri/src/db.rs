@@ -73,6 +73,17 @@ pub fn initialize(database_path: PathBuf, settings_path: PathBuf) -> Result<AppS
               tokens INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0,
               created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS free_sessions (
+              id TEXT PRIMARY KEY, title TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'inspiration',
+              context_type TEXT NOT NULL DEFAULT 'none', project_id TEXT, custom_context TEXT NOT NULL DEFAULT '',
+              model_profile_id TEXT, pinned INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_message_preview TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS free_messages (
+              id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL,
+              content TEXT NOT NULL, provider_name TEXT NOT NULL DEFAULT '',
+              model_profile_id TEXT, tokens INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS review_issues (
               id TEXT PRIMARY KEY, project_id TEXT NOT NULL, chapter_no INTEGER NOT NULL,
               severity TEXT NOT NULL, category TEXT NOT NULL, message TEXT NOT NULL,
@@ -81,6 +92,8 @@ pub fn initialize(database_path: PathBuf, settings_path: PathBuf) -> Result<AppS
             CREATE INDEX IF NOT EXISTS memory_project_idx ON memory_items(project_id, chapter_no);
             CREATE INDEX IF NOT EXISTS runs_project_idx ON generation_runs(project_id, created_at);
             CREATE INDEX IF NOT EXISTS model_conversations_created_idx ON model_conversations(created_at DESC);
+            CREATE INDEX IF NOT EXISTS free_sessions_updated_idx ON free_sessions(pinned DESC, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS free_messages_session_idx ON free_messages(session_id, created_at);
             "#,
         )
         .map_err(|error| error.to_string())?;
@@ -196,6 +209,28 @@ fn apply_migrations(connection: &mut Connection) -> Result<(), String> {
             r#"
             ALTER TABLE model_profiles ADD COLUMN adapter_mode TEXT NOT NULL DEFAULT 'openai';
             PRAGMA user_version = 5;
+            "#,
+        ).map_err(|error| error.to_string())?;
+        transaction.commit().map_err(|error| error.to_string())?;
+    }
+    if version < 6 {
+        let transaction = connection.transaction().map_err(|error| error.to_string())?;
+        transaction.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS free_sessions (
+              id TEXT PRIMARY KEY, title TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'inspiration',
+              context_type TEXT NOT NULL DEFAULT 'none', project_id TEXT, custom_context TEXT NOT NULL DEFAULT '',
+              model_profile_id TEXT, pinned INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_message_preview TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS free_messages (
+              id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL,
+              content TEXT NOT NULL, provider_name TEXT NOT NULL DEFAULT '',
+              model_profile_id TEXT, tokens INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS free_sessions_updated_idx ON free_sessions(pinned DESC, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS free_messages_session_idx ON free_messages(session_id, created_at);
+            PRAGMA user_version = 6;
             "#,
         ).map_err(|error| error.to_string())?;
         transaction.commit().map_err(|error| error.to_string())?;
@@ -900,6 +935,191 @@ pub fn clear_model_conversations(connection: &Connection) -> Result<(), String> 
     connection.execute("DELETE FROM model_conversations", [])
         .map_err(|error| error.to_string())?;
     Ok(())
+}
+
+fn normalize_free_mode(value: &str) -> &str {
+    match value {
+        "editor" | "structure" => value,
+        _ => "inspiration",
+    }
+}
+
+fn normalize_context_type(value: &str) -> &str {
+    match value {
+        "project" | "story_bible" | "master_outline" | "latest_chapter" | "custom" => value,
+        _ => "none",
+    }
+}
+
+fn free_session_from_row(row: &Row<'_>) -> rusqlite::Result<FreeSession> {
+    Ok(FreeSession {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        mode: row.get(2)?,
+        context_type: row.get(3)?,
+        project_id: row.get(4)?,
+        custom_context: row.get(5)?,
+        model_profile_id: row.get(6)?,
+        pinned: row.get::<_, i64>(7)? != 0,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
+        last_message_preview: row.get(10)?,
+    })
+}
+
+fn free_message_from_row(row: &Row<'_>) -> rusqlite::Result<FreeMessage> {
+    Ok(FreeMessage {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        role: row.get(2)?,
+        content: row.get(3)?,
+        provider_name: row.get(4)?,
+        model_profile_id: row.get(5)?,
+        tokens: row.get(6)?,
+        created_at: row.get(7)?,
+    })
+}
+
+fn get_free_session_without_messages(connection: &Connection, session_id: &str) -> Result<FreeSession, String> {
+    connection
+        .query_row(
+            "SELECT id,title,mode,context_type,project_id,custom_context,model_profile_id,pinned,created_at,updated_at,last_message_preview
+             FROM free_sessions WHERE id=?",
+            [session_id],
+            free_session_from_row,
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "自由创作会话不存在".into())
+}
+
+pub fn list_free_sessions(connection: &Connection) -> Result<Vec<FreeSession>, String> {
+    let mut statement = connection.prepare(
+        "SELECT id,title,mode,context_type,project_id,custom_context,model_profile_id,pinned,created_at,updated_at,last_message_preview
+         FROM free_sessions ORDER BY pinned DESC, updated_at DESC",
+    ).map_err(|error| error.to_string())?;
+    let rows = statement.query_map([], free_session_from_row)
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string());
+    rows
+}
+
+pub fn get_free_session(connection: &Connection, session_id: &str) -> Result<FreeSessionBundle, String> {
+    let session = get_free_session_without_messages(connection, session_id)?;
+    let mut statement = connection.prepare(
+        "SELECT id,session_id,role,content,provider_name,model_profile_id,tokens,created_at
+         FROM free_messages WHERE session_id=? ORDER BY created_at ASC",
+    ).map_err(|error| error.to_string())?;
+    let messages = statement.query_map([session_id], free_message_from_row)
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    Ok(FreeSessionBundle { session, messages })
+}
+
+pub fn create_free_session(connection: &Connection, input: CreateFreeSessionInput) -> Result<FreeSessionBundle, String> {
+    let id = new_id("free");
+    let title = if input.title.trim().is_empty() { "未命名自由创作".to_string() } else { input.title.trim().chars().take(80).collect() };
+    let timestamp = now();
+    connection.execute(
+        "INSERT INTO free_sessions(id,title,mode,context_type,project_id,custom_context,model_profile_id,pinned,created_at,updated_at,last_message_preview)
+         VALUES(?,?,?,?,?,?,?,0,?,?, '')",
+        params![
+            id,
+            title,
+            normalize_free_mode(input.mode.trim()),
+            normalize_context_type(input.context_type.trim()),
+            input.project_id.filter(|value| !value.trim().is_empty()),
+            input.custom_context.trim(),
+            input.model_profile_id.filter(|value| !value.trim().is_empty()),
+            timestamp,
+            timestamp,
+        ],
+    ).map_err(|error| error.to_string())?;
+    get_free_session(connection, &id)
+}
+
+pub fn update_free_session(connection: &Connection, session_id: &str, input: UpdateFreeSessionInput) -> Result<FreeSession, String> {
+    get_free_session_without_messages(connection, session_id)?;
+    let title = if input.title.trim().is_empty() { "未命名自由创作".to_string() } else { input.title.trim().chars().take(80).collect() };
+    connection.execute(
+        "UPDATE free_sessions SET title=?,mode=?,context_type=?,project_id=?,custom_context=?,model_profile_id=?,pinned=?,updated_at=? WHERE id=?",
+        params![
+            title,
+            normalize_free_mode(input.mode.trim()),
+            normalize_context_type(input.context_type.trim()),
+            input.project_id.filter(|value| !value.trim().is_empty()),
+            input.custom_context.trim(),
+            input.model_profile_id.filter(|value| !value.trim().is_empty()),
+            if input.pinned { 1 } else { 0 },
+            now(),
+            session_id,
+        ],
+    ).map_err(|error| error.to_string())?;
+    get_free_session_without_messages(connection, session_id)
+}
+
+pub fn append_free_message(
+    connection: &Connection,
+    session_id: &str,
+    role: &str,
+    content: &str,
+    provider_name: &str,
+    model_profile_id: Option<&str>,
+    tokens: i64,
+) -> Result<FreeMessage, String> {
+    get_free_session_without_messages(connection, session_id)?;
+    if content.trim().is_empty() { return Err("自由创作消息不能为空".into()); }
+    let id = new_id("freemsg");
+    let timestamp = now();
+    connection.execute(
+        "INSERT INTO free_messages(id,session_id,role,content,provider_name,model_profile_id,tokens,created_at)
+         VALUES(?,?,?,?,?,?,?,?)",
+        params![id, session_id, role, content.trim(), provider_name, model_profile_id, tokens.max(0), timestamp],
+    ).map_err(|error| error.to_string())?;
+    connection.execute(
+        "UPDATE free_sessions SET updated_at=?,last_message_preview=? WHERE id=?",
+        params![timestamp, content.trim().chars().take(120).collect::<String>(), session_id],
+    ).map_err(|error| error.to_string())?;
+    connection.query_row(
+        "SELECT id,session_id,role,content,provider_name,model_profile_id,tokens,created_at FROM free_messages WHERE id=?",
+        [id.as_str()],
+        free_message_from_row,
+    ).map_err(|error| error.to_string())
+}
+
+pub fn delete_free_session(connection: &Connection, session_id: &str) -> Result<(), String> {
+    get_free_session_without_messages(connection, session_id)?;
+    connection.execute("DELETE FROM free_messages WHERE session_id=?", [session_id]).map_err(|error| error.to_string())?;
+    connection.execute("DELETE FROM free_sessions WHERE id=?", [session_id]).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+pub fn delete_free_message(connection: &Connection, message_id: &str) -> Result<(), String> {
+    let affected = connection.execute("DELETE FROM free_messages WHERE id=?", [message_id]).map_err(|error| error.to_string())?;
+    if affected == 0 { return Err("自由创作消息不存在或已删除".into()); }
+    Ok(())
+}
+
+pub fn save_free_message_as_artifact(connection: &Connection, input: SaveFreeMessageInput) -> Result<(), String> {
+    get_project(connection, &input.project_id)?;
+    let content: String = connection.query_row("SELECT content FROM free_messages WHERE id=? AND role='assistant'", [input.message_id.as_str()], |row| row.get(0))
+        .optional().map_err(|error| error.to_string())?
+        .ok_or_else(|| "只能保存助手回复，或消息已经不存在".to_string())?;
+    let title = if input.title.trim().is_empty() { "自由创作片段" } else { input.title.trim() };
+    let kind = if input.kind.trim().is_empty() { format!("free_note_{}", input.message_id) } else { input.kind.trim().to_string() };
+    upsert_artifact(connection, &input.project_id, &kind, title, &content)
+}
+
+pub fn free_session_export(connection: &Connection, session_id: &str) -> Result<(String, String), String> {
+    let bundle = get_free_session(connection, session_id)?;
+    let mut markdown = format!("# {}\n\n", bundle.session.title);
+    markdown.push_str(&format!("- 创作模式：{}\n- 上下文：{}\n\n", bundle.session.mode, bundle.session.context_type));
+    for message in bundle.messages {
+        markdown.push_str(&format!("## {}\n\n{}\n\n", if message.role == "user" { "用户" } else { "助手" }, message.content));
+    }
+    Ok((bundle.session.title, markdown))
 }
 
 pub fn save_model_profile(connection: &mut Connection, input: SaveModelProfileInput) -> Result<ModelProfile, String> {

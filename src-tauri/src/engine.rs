@@ -491,6 +491,319 @@ pub async fn assist_premise(state: State<'_, db::AppState>, input: PremiseAssist
     normalize_premise_response(value)
 }
 
+fn free_context_text(bundle: Option<&ProjectBundle>, context_type: &str, custom_context: &str) -> String {
+    if context_type == "custom" {
+        return custom_context.trim().chars().take(12_000).collect();
+    }
+    let Some(bundle) = bundle else { return String::new(); };
+    let project = &bundle.project;
+    let mut output = format!(
+        "项目：{}\n题材：{}\n平台：{}\n一句话创意：{}\n创作基调：{}\n",
+        project.title, project.genre, project.platform, project.premise, project.tone
+    );
+    match context_type {
+        "story_bible" => {
+            if let Some(artifact) = bundle.artifacts.iter().find(|item| item.kind == "story_bible" || item.kind == "short_concept") {
+                output.push_str(&format!("\n故事圣经：\n{}", artifact.content));
+            }
+        }
+        "master_outline" => {
+            if let Some(artifact) = bundle.artifacts.iter().find(|item| item.kind == "master_outline" || item.kind == "short_outline") {
+                output.push_str(&format!("\n全书大纲：\n{}", artifact.content));
+            }
+        }
+        "latest_chapter" => {
+            if let Some(chapter) = bundle.chapters.iter().max_by_key(|item| item.chapter_no) {
+                output.push_str(&format!("\n最近章节：第{}章 {}\n{}\n{}", chapter.chapter_no, chapter.title, chapter.outline, chapter.content));
+            }
+        }
+        "project" => {
+            for artifact in bundle.artifacts.iter().take(4) {
+                output.push_str(&format!("\n{}：\n{}", artifact.title, artifact.content));
+            }
+            if let Some(chapter) = bundle.chapters.iter().max_by_key(|item| item.chapter_no) {
+                output.push_str(&format!("\n最近章节：第{}章 {}\n{}\n", chapter.chapter_no, chapter.title, chapter.summary));
+            }
+            if !bundle.memory.is_empty() {
+                output.push_str("\n关键记忆：\n");
+                for item in bundle.memory.iter().take(12) {
+                    output.push_str(&format!("- {}：{}\n", item.title, item.content));
+                }
+            }
+        }
+        _ => {}
+    }
+    output.chars().take(18_000).collect()
+}
+
+fn free_reply_text(value: &Value) -> String {
+    for key in ["reply", "content", "answer", "text", "message"] {
+        if let Some(text) = value.get(key).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty()) {
+            return text.to_string();
+        }
+    }
+    value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string())
+}
+
+pub async fn free_chat(state: State<'_, db::AppState>, input: FreeChatInput) -> Result<FreeSessionBundle, String> {
+    if input.content.trim().is_empty() {
+        return Err("请输入想和 AI 讨论的内容".into());
+    }
+    let (session_id, prompt, settings) = {
+        let connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
+        let existing = db::get_free_session(&connection, &input.session_id)?;
+        let settings = db::settings_for_profile(&connection, existing.session.model_profile_id.as_deref(), &state.settings_path)?;
+        let project_bundle = if existing.session.context_type != "none" {
+            existing.session.project_id.as_deref()
+                .and_then(|project_id| db::get_bundle(&connection, project_id, db::engine_info(&settings)).ok())
+        } else {
+            None
+        };
+        let user_message = db::append_free_message(&connection, &input.session_id, "user", input.content.trim(), "", existing.session.model_profile_id.as_deref(), 0)?;
+        let messages = db::get_free_session(&connection, &input.session_id)?.messages;
+        let history = messages.iter()
+            .rev()
+            .take(14)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|message| format!(
+                "{}：{}",
+                if message.role == "user" { "用户" } else { "助手" },
+                message.content.chars().take(2600).collect::<String>()
+            ))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mode_instruction = match existing.session.mode.as_str() {
+            "editor" => "你现在是严格但具体的小说编辑，先指出问题，再给出可直接采用的改写方案。",
+            "structure" => "你现在是故事架构师，优先处理冲突、因果、节奏、人物动机和伏笔回收。",
+            _ => "你现在是灵感陪练，优先提供有画面、有冲突、能继续写下去的创作选择。",
+        };
+        let context = free_context_text(project_bundle.as_ref(), &existing.session.context_type, &existing.session.custom_context);
+        let prompt = format!(
+            "{}\n\n{}\
+\n\n当前上下文：\n{}\n\n最近对话：\n{}\n\n本轮用户消息：\n{}\n\n\
+请只返回合法 JSON，不要 Markdown 代码围栏，格式必须是 {{\"reply\":\"给用户的中文回复\"}}。回复可以分段，但不要输出 JSON 之外的字段。",
+            mode_instruction,
+            if context.is_empty() { "当前没有绑定项目上下文。" } else { "请严格遵守以下项目资料，不要擅自改写既有设定。" },
+            if context.is_empty() { "无" } else { context.as_str() },
+            if history.is_empty() { "无" } else { history.as_str() },
+            user_message.content
+        );
+        (input.session_id, prompt, settings)
+    };
+    if settings.model.trim().is_empty() || settings.api_key.trim().is_empty() {
+        return Err("请先在“模型档案”中配置可用模型和 Bearer 令牌".into());
+    }
+    let result = request_json_with_skill(&settings, "自由创作对话：保持用户设定，回复要能直接推进创作；必须严格返回 JSON。", prompt)
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some((value, provider, tokens)) = result else {
+        return Err("当前模型未启用，无法进行自由创作".into());
+    };
+    let reply = free_reply_text(&value);
+    {
+        let connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
+        db::append_free_message(&connection, &session_id, "assistant", &reply, &provider, Some(&settings.profile_id), tokens)?;
+        db::get_free_session(&connection, &session_id)
+    }
+}
+
+fn free_project_fallback_premise(messages: &[FreeMessage], session_title: &str) -> String {
+    messages.iter()
+        .filter(|message| message.role == "user" && !message.content.trim().is_empty())
+        .map(|message| message.content.trim().to_string())
+        .find(|content| content.chars().count() >= 12)
+        .or_else(|| {
+            messages.iter()
+                .find(|message| !message.content.trim().is_empty())
+                .map(|message| message.content.trim().to_string())
+        })
+        .unwrap_or_else(|| format!("围绕《{}》展开一段具有明确人物目标、核心冲突和持续悬念的小说故事。", session_title))
+}
+
+pub async fn create_project_from_free_session(
+    state: State<'_, db::AppState>,
+    session_id: String,
+    requested_kind: String,
+) -> Result<ProjectBundle, String> {
+    let kind = if requested_kind.trim().eq_ignore_ascii_case("short") { "short" } else { "long" };
+    let (session, messages, settings, prompt) = {
+        let connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
+        let bundle = db::get_free_session(&connection, &session_id)?;
+        let settings = db::settings_for_profile(&connection, bundle.session.model_profile_id.as_deref(), &state.settings_path)?;
+        let project_bundle = if bundle.session.context_type != "none" {
+            bundle.session.project_id.as_deref()
+                .and_then(|project_id| db::get_bundle(&connection, project_id, db::engine_info(&settings)).ok())
+        } else {
+            None
+        };
+        let transcript = bundle.messages.iter()
+            .map(|message| format!(
+                "{}：{}",
+                if message.role == "user" { "用户" } else { "助手" },
+                message.content.chars().take(4200).collect::<String>()
+            ))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let context = free_context_text(project_bundle.as_ref(), &bundle.session.context_type, &bundle.session.custom_context);
+        let prompt = format!(
+            "请把下面的自由创作会话整理成一个可执行的中文小说项目配置。目标类型：{}。\n\
+必须保留用户已经明确提出的题材、人物目标、冲突和世界观，不要凭空改变核心创意；缺失信息可以合理补全。\n\
+只返回合法 JSON，不要 Markdown 代码围栏，字段必须包含：title、genre、platform、premise、tone、targetWords、targetEmotion、pointOfView、platformTemplate、sectionCount、storyBible、masterOutline。\n\
+targetWords 必须是数字；premise 至少 12 个中文字符；sectionCount 取 8-20。\n\n\
+项目上下文：\n{}\n\n自由创作会话：\n{}",
+            if kind == "short" { "短篇小说" } else { "长篇小说" },
+            if context.is_empty() { "无" } else { context.as_str() },
+            if transcript.is_empty() { "会话暂无消息，请根据会话标题构思。" } else { transcript.as_str() },
+        );
+        (bundle.session, bundle.messages, settings, prompt)
+    };
+    if settings.model.trim().is_empty() || settings.api_key.trim().is_empty() {
+        return Err("请先在“模型档案”中配置可用模型和 Bearer 令牌，再进行自动解析".into());
+    }
+    let result = request_json_with_skill(
+        &settings,
+        "自由会话项目化：把创意整理成项目字段，不能丢失用户设定；必须严格返回 JSON。",
+        prompt,
+    ).await.map_err(|error| error.to_string())?;
+    let Some((value, _, _)) = result else {
+        return Err("当前模型未启用，无法解析自由会话".into());
+    };
+    let premise = non_empty_string(&value, &["premise", "concept", "idea", "synopsis"])
+        .filter(|text| text.chars().count() >= 12)
+        .unwrap_or_else(|| free_project_fallback_premise(&messages, &session.title));
+    let title = non_empty_string(&value, &["title", "bookTitle", "name"]).unwrap_or_else(|| session.title.clone());
+    let input = CreateProjectInput {
+        title: if title.trim().chars().count() < 2 { "自由创作项目".into() } else { title.chars().take(80).collect() },
+        genre: non_empty_string(&value, &["genre", "category", "theme"]).unwrap_or_else(|| "待定题材".into()),
+        platform: non_empty_string(&value, &["platform", "targetPlatform"]).unwrap_or_else(|| "通用平台".into()),
+        premise: premise.chars().take(500).collect(),
+        tone: non_empty_string(&value, &["tone", "style", "writingStyle"]).unwrap_or_else(|| "自然、具体、保持悬念".into()),
+        target_words: integer_value(&value, &["targetWords", "target_words", "wordCount"]).unwrap_or(if kind == "short" { 12_000 } else { 300_000 }),
+        kind: kind.into(),
+        short_spec: if kind == "short" {
+            Some(CreateShortStoryInput {
+                target_emotion: non_empty_string(&value, &["targetEmotion", "emotion"]).unwrap_or_else(|| "情绪递进后完成反转".into()),
+                point_of_view: non_empty_string(&value, &["pointOfView", "pov"]).unwrap_or_else(|| "第三人称限知".into()),
+                platform_template: non_empty_string(&value, &["platformTemplate", "template"]).unwrap_or_else(|| "通用短篇".into()),
+                workflow_mode: "guided".into(),
+                section_count: integer_value(&value, &["sectionCount", "sections"]).unwrap_or(10).clamp(8, 20),
+            })
+        } else {
+            None
+        },
+    };
+    let connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
+    let project_id = db::create_project(&connection, input.clone())?;
+    let story_bible = non_empty_string(&value, &["storyBible", "story_bible", "concept", "storyConcept"])
+        .unwrap_or_else(|| format!("# 《{}》故事圣经\n\n## 一句话创意\n{}\n\n## 创作基调\n{}\n\n## 核心冲突\n请继续补充主要人物、欲望、阻力和不可逆事件。", input.title, input.premise, input.tone));
+    let master_outline = non_empty_string(&value, &["masterOutline", "master_outline", "outline", "storyOutline"])
+        .unwrap_or_else(|| format!("# 《{}》{}大纲\n\n1. 开篇：建立主角目标、读者钩子与第一重冲突。\n2. 发展：让人物选择不断付出代价，逐步揭开核心谜团。\n3. 高潮：主线冲突汇合，主角以主动选择改变局面。\n4. 收束：回收关键伏笔，完成情绪与人物弧光。", input.title, if kind == "short" { "分节" } else { "全书" }));
+    let bible_kind = if kind == "short" { "short_concept" } else { "story_bible" };
+    let bible_title = if kind == "short" { "短篇创作卡" } else { "故事圣经" };
+    let outline_kind = if kind == "short" { "short_outline" } else { "master_outline" };
+    let outline_title = if kind == "short" { "短篇分节大纲" } else { "全书大纲" };
+    db::upsert_artifact(&connection, &project_id, bible_kind, bible_title, &story_bible)?;
+    db::upsert_artifact(&connection, &project_id, outline_kind, outline_title, &master_outline)?;
+    let imported_digest = format!(
+        "# 自由会话整理\n\n来源会话：{}\n\n## 解析后的项目定位\n- 题材：{}\n- 平台：{}\n- 基调：{}\n- 目标字数：{}\n\n## 一句话创意\n{}\n\n## 会话摘要\n{}",
+        session.title,
+        value.get("genre").and_then(Value::as_str).unwrap_or("待定题材"),
+        value.get("platform").and_then(Value::as_str).unwrap_or("通用平台"),
+        value.get("tone").and_then(Value::as_str).unwrap_or("自然、具体、保持悬念"),
+        value.get("targetWords").and_then(Value::as_i64).unwrap_or(input.target_words),
+        input.premise,
+        messages.iter().map(|message| format!("### {}\n\n{}", if message.role == "user" { "用户" } else { "助手" }, message.content)).collect::<Vec<_>>().join("\n\n"),
+    );
+    db::upsert_artifact(&connection, &project_id, "free_import", "自由会话整理", &imported_digest)?;
+    db::get_bundle(&connection, &project_id, db::engine_info(&settings))
+}
+
+fn normalize_chapter_assist_response(value: Value, provider: String, tokens: i64) -> Result<ChapterAssistResponse, String> {
+    let reply = non_empty_string(&value, &["reply", "message", "explanation", "analysis"])
+        .unwrap_or_else(|| value.to_string());
+    if reply.trim().is_empty() {
+        return Err("模型没有返回章节协作建议".into());
+    }
+    let changes = value.get("changes")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(|item| item.as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_string)).take(8).collect())
+        .unwrap_or_default();
+    Ok(ChapterAssistResponse {
+        reply,
+        proposed_title: non_empty_string(&value, &["proposedTitle", "title"]),
+        proposed_outline: non_empty_string(&value, &["proposedOutline", "outline"]),
+        proposed_content: non_empty_string(&value, &["proposedContent", "content", "rewrittenContent"]),
+        proposed_summary: non_empty_string(&value, &["proposedSummary", "summary"]),
+        changes,
+        provider,
+        tokens,
+    })
+}
+
+pub async fn assist_chapter(state: State<'_, db::AppState>, input: ChapterAssistInput) -> Result<ChapterAssistResponse, String> {
+    if input.chapter_id.trim().is_empty() {
+        return Err("章节 ID 不能为空".into());
+    }
+    if input.instruction.trim().is_empty() {
+        return Err("请先告诉 AI 你希望如何修改这一章".into());
+    }
+    let action = if input.action.trim().eq_ignore_ascii_case("rewrite") { "rewrite" } else { "consult" };
+    let (settings, prompt) = {
+        let connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
+        let chapter = db::get_chapter(&connection, &input.chapter_id)?;
+        let project = db::get_project(&connection, &chapter.project_id)?;
+        let settings = db::settings_for_profile(&connection, input.model_profile_id.as_deref(), &state.settings_path)?;
+        let history = input.history.iter()
+            .filter(|message| ["user", "assistant"].contains(&message.role.as_str()) && !message.content.trim().is_empty())
+            .rev()
+            .take(8)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|message| format!("{}：{}", if message.role == "user" { "用户" } else { "AI" }, message.content.trim().chars().take(1600).collect::<String>()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let request_title = if input.title.trim().is_empty() { chapter.title.as_str() } else { input.title.trim() };
+        let request_outline = if input.outline.trim().is_empty() { chapter.outline.as_str() } else { input.outline.trim() };
+        let request_content = if input.content.trim().is_empty() { chapter.content.as_str() } else { input.content.trim() };
+        let request_summary = if input.summary.trim().is_empty() { chapter.summary.as_str() } else { input.summary.trim() };
+        let prompt = format!(
+            "你是中文网络小说的章节编辑和共同作者。请围绕项目《{}》第{}{}协助用户修改当前章节。\n\
+项目题材：{}；项目创意：{}；创作基调：{}。\n\
+当前章节标题：{}\n当前细纲：{}\n当前摘要：{}\n当前正文：{}\n\n\
+最近协作对话：{}\n\n本轮要求：{}\n\n\
+工作模式：{}。\n只返回合法 JSON，不要 Markdown 代码围栏。必须返回 reply 和 changes；只有在确实需要改稿时才返回 proposedTitle、proposedOutline、proposedContent、proposedSummary。\
+如果是 rewrite，proposedContent 必须返回完整章节正文，不能只返回片段；保持原有剧情事实、人物关系和叙事视角，不要擅自增加新的主线。",
+            project.title,
+            chapter.chapter_no,
+            if project.kind == "short" { "节" } else { "章" },
+            project.genre,
+            project.premise,
+            project.tone,
+            request_title,
+            request_outline,
+            request_summary,
+            request_content,
+            if history.is_empty() { "无" } else { history.as_str() },
+            input.instruction.trim(),
+            if action == "rewrite" { "请生成可直接应用的完整修改稿，并在 reply 中说明主要改动。" } else { "先分析问题并给出具体、可执行的修改建议，不要擅自重写全文。" },
+        );
+        (settings, prompt)
+    };
+    if settings.model.trim().is_empty() || settings.api_key.trim().is_empty() {
+        return Err("请先在“模型档案”中配置可用模型和 Bearer 令牌".into());
+    }
+    let skill_prompt = "章节协作编辑：尊重现有章节事实，先理解用户目标，再给出具体修改；rewrite 模式必须返回完整正文。";
+    let Some((value, provider, tokens)) = request_json_with_skill(&settings, skill_prompt, prompt)
+        .await
+        .map_err(|error| error.to_string())? else {
+        return Err("当前模型未启用，无法进行章节协作".into());
+    };
+    normalize_chapter_assist_response(value, provider, tokens)
+}
+
 #[cfg(test)]
 async fn request_json(settings: &StoredModelSettings, prompt: String) -> Result<Option<(Value, String, i64)>, ModelError> {
     request_json_with_skill(settings, "", prompt).await

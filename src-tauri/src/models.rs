@@ -210,6 +210,41 @@ pub struct DeslopChapterInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ChapterAssistMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChapterAssistInput {
+    pub chapter_id: String,
+    pub instruction: String,
+    pub action: String,
+    pub title: String,
+    pub outline: String,
+    pub content: String,
+    pub summary: String,
+    #[serde(default)]
+    pub history: Vec<ChapterAssistMessage>,
+    pub model_profile_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChapterAssistResponse {
+    pub reply: String,
+    pub proposed_title: Option<String>,
+    pub proposed_outline: Option<String>,
+    pub proposed_content: Option<String>,
+    pub proposed_summary: Option<String>,
+    pub changes: Vec<String>,
+    pub provider: String,
+    pub tokens: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChapterRevision {
     pub id: String,
     pub chapter_id: String,
@@ -251,6 +286,82 @@ pub struct ModelConversation {
     pub duration_ms: i64,
     pub created_at: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreeSession {
+    pub id: String,
+    pub title: String,
+    pub mode: String,
+    pub context_type: String,
+    pub project_id: Option<String>,
+    pub custom_context: String,
+    pub model_profile_id: Option<String>,
+    pub pinned: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    pub last_message_preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreeMessage {
+    pub id: String,
+    pub session_id: String,
+    pub role: String,
+    pub content: String,
+    pub provider_name: String,
+    pub model_profile_id: Option<String>,
+    pub tokens: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreeSessionBundle {
+    pub session: FreeSession,
+    pub messages: Vec<FreeMessage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateFreeSessionInput {
+    pub title: String,
+    pub mode: String,
+    pub context_type: String,
+    pub project_id: Option<String>,
+    pub custom_context: String,
+    pub model_profile_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateFreeSessionInput {
+    pub title: String,
+    pub mode: String,
+    pub context_type: String,
+    pub project_id: Option<String>,
+    pub custom_context: String,
+    pub model_profile_id: Option<String>,
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreeChatInput {
+    pub session_id: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveFreeMessageInput {
+    pub message_id: String,
+    pub project_id: String,
+    pub title: String,
+    pub kind: String,
+}
+
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

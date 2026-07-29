@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { api } from "./bridge";
 import type {
-  BrowserSessionStatus, Chapter, ChapterRevision, CreateProjectInput, CreateScanJobInput, ModelConversation, ModelProfile,
+  BrowserSessionStatus, Chapter, ChapterRevision, ChapterAssistMessage, ChapterAssistResponse, CreateProjectInput, CreateScanJobInput, ModelConversation, ModelProfile,
   PremiseChatMessage, ProjectBundle, ProjectKind, SaveModelProfileInput, ScanBundle, ScanJob, SkillDefinition, SkillVersion,
-  StoryProject, TrashItem, UpdateChapterInput,
+  StoryProject, TrashItem, UpdateChapterInput, FreeContextType, FreeMessage, FreeMode, FreeSession, FreeSessionBundle,
 } from "./types";
 
-type Workspace = "project" | "scan" | "skills" | "trash" | "models" | "conversations";
+type Workspace = "project" | "free" | "scan" | "skills" | "trash" | "models" | "conversations";
 type ProjectView = "overview" | "chapters" | "memory" | "review";
 
 const stageNames: Record<string, string> = {
@@ -55,6 +55,10 @@ export function Studio() {
   const [editingChapter, setEditingChapter] = useState<Chapter | null>(null);
   const [chapterForm, setChapterForm] = useState<UpdateChapterInput>({ title: "", outline: "", content: "", summary: "" });
   const [revisions, setRevisions] = useState<ChapterRevision[]>([]);
+  const [chapterAiHistory, setChapterAiHistory] = useState<ChapterAssistMessage[]>([]);
+  const [chapterAiInput, setChapterAiInput] = useState("");
+  const [chapterAiBusy, setChapterAiBusy] = useState(false);
+  const [chapterAiProposal, setChapterAiProposal] = useState<ChapterAssistResponse | null>(null);
   const [deslopBusyChapterId, setDeslopBusyChapterId] = useState<string | null>(null);
   const autoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -71,6 +75,12 @@ export function Studio() {
   const [profileForm, setProfileForm] = useState<SaveModelProfileInput>(initialProfile);
   const [trash, setTrash] = useState<TrashItem[]>([]);
   const [conversations, setConversations] = useState<ModelConversation[]>([]);
+  const [freeSessions, setFreeSessions] = useState<FreeSession[]>([]);
+  const [freeBundle, setFreeBundle] = useState<FreeSessionBundle | null>(null);
+  const [freeInput, setFreeInput] = useState("");
+  const [freeBusy, setFreeBusy] = useState(false);
+  const [freeConvertBusy, setFreeConvertBusy] = useState(false);
+  const [freeDraftTitle, setFreeDraftTitle] = useState("未命名自由创作");
 
   const notify = (value: string) => { setMessage(value); window.setTimeout(() => setMessage(""), 4000); };
   const fail = (reason: unknown) => setError(errorText(reason));
@@ -183,6 +193,7 @@ export function Studio() {
 
   const openChapter = async (chapter: Chapter) => {
     setEditingChapter(chapter); setChapterForm({ title: chapter.title, outline: chapter.outline, content: chapter.content, summary: chapter.summary });
+    setChapterAiHistory([]); setChapterAiInput(""); setChapterAiProposal(null);
     try { setRevisions(await api.chapterRevisions(chapter.id)); } catch (reason) { fail(reason); }
   };
   const saveChapter = async (event: FormEvent) => {
@@ -221,9 +232,129 @@ export function Studio() {
       notify("已调用当前激活的去 AI Skill，正文已生成新版本");
     } catch (reason) { fail(reason); } finally { setDeslopBusyChapterId(null); }
   };
+  const askChapterAi = async (action: "consult" | "rewrite", overrideInstruction?: string) => {
+    if (!editingChapter || chapterAiBusy) return;
+    const instruction = (overrideInstruction ?? chapterAiInput).trim();
+    if (!instruction) return;
+    setChapterAiBusy(true); setError("");
+    try {
+      const result = await api.assistChapter({
+        chapterId: editingChapter.id,
+        instruction,
+        action,
+        ...chapterForm,
+        history: chapterAiHistory,
+        modelProfileId: null,
+      });
+      setChapterAiHistory((items) => [...items, { role: "user" as const, content: instruction }, { role: "assistant" as const, content: result.reply }].slice(-16));
+      setChapterAiProposal(result);
+      setChapterAiInput("");
+    } catch (reason) { fail(reason); } finally { setChapterAiBusy(false); }
+  };
+  const applyChapterAiProposal = () => {
+    if (!chapterAiProposal) return;
+    setChapterForm((current) => ({
+      title: chapterAiProposal.proposedTitle || current.title,
+      outline: chapterAiProposal.proposedOutline || current.outline,
+      content: chapterAiProposal.proposedContent || current.content,
+      summary: chapterAiProposal.proposedSummary || current.summary,
+    }));
+    notify("AI 修改稿已应用到编辑器，请检查后点击“保存新版本”");
+  };
 
   const loadScans = async (selectedId?: string) => {
     const jobs = await api.scans(); setScanJobs(jobs); const id = selectedId || scanBundle?.job.id || jobs[0]?.id; if (id && jobs.some((job) => job.id === id)) setScanBundle(await api.scan(id)); else setScanBundle(null);
+  };
+  const loadFree = async (selectedId?: string) => {
+    const sessions = await api.freeSessions();
+    setFreeSessions(sessions);
+    const id = selectedId || freeBundle?.session.id || sessions[0]?.id;
+    if (id && sessions.some((session) => session.id === id)) setFreeBundle(await api.freeSession(id));
+    else setFreeBundle(null);
+  };
+  const createFree = async () => {
+    try {
+      const created = await api.createFreeSession({
+        title: freeDraftTitle,
+        mode: "inspiration",
+        contextType: bundle ? "project" : "none",
+        projectId: bundle?.project.id || null,
+        customContext: "",
+        modelProfileId: profiles.find((profile) => profile.isDefault)?.id || profiles[0]?.id || null,
+      });
+      setFreeSessions((items) => [created.session, ...items]);
+      setFreeBundle(created);
+      setFreeDraftTitle("未命名自由创作");
+      notify("自由创作会话已创建");
+    } catch (reason) { fail(reason); }
+  };
+  const updateFree = async (patch: Partial<FreeSession>) => {
+    if (!freeBundle) return;
+    try {
+      const session = await api.updateFreeSession(freeBundle.session.id, {
+        title: patch.title ?? freeBundle.session.title,
+        mode: (patch.mode ?? freeBundle.session.mode) as FreeMode,
+        contextType: (patch.contextType ?? freeBundle.session.contextType) as FreeContextType,
+        projectId: patch.projectId === undefined ? freeBundle.session.projectId : patch.projectId,
+        customContext: patch.customContext ?? freeBundle.session.customContext,
+        modelProfileId: patch.modelProfileId === undefined ? freeBundle.session.modelProfileId : patch.modelProfileId,
+        pinned: patch.pinned ?? freeBundle.session.pinned,
+      });
+      setFreeBundle((current) => current ? { ...current, session } : current);
+      setFreeSessions((items) => items.map((item) => item.id === session.id ? session : item));
+    } catch (reason) { fail(reason); }
+  };
+  const sendFree = async () => {
+    const content = freeInput.trim();
+    if (!content || !freeBundle || freeBusy) return;
+    setFreeBusy(true); setError("");
+    try {
+      setFreeInput("");
+      const result = await api.sendFreeMessage(freeBundle.session.id, content);
+      setFreeBundle(result);
+      setFreeSessions((items) => items.map((item) => item.id === result.session.id ? result.session : item));
+    } catch (reason) { setFreeInput(content); fail(reason); } finally { setFreeBusy(false); }
+  };
+  const deleteFreeSession = async (session: FreeSession) => {
+    if (!confirm(`删除“${session.title}”及其中的全部消息？此操作无法撤销。`)) return;
+    try {
+      await api.deleteFreeSession(session.id);
+      const remaining = freeSessions.filter((item) => item.id !== session.id);
+      setFreeSessions(remaining);
+      if (freeBundle?.session.id === session.id) setFreeBundle(remaining[0] ? await api.freeSession(remaining[0].id) : null);
+      notify("自由创作会话已删除");
+    } catch (reason) { fail(reason); }
+  };
+  const deleteFreeMessage = async (message: FreeMessage) => {
+    if (!freeBundle || !confirm("删除这条消息？")) return;
+    try {
+      await api.deleteFreeMessage(message.id);
+      setFreeBundle((current) => current ? { ...current, messages: current.messages.filter((item) => item.id !== message.id) } : current);
+      notify("消息已删除");
+    } catch (reason) { fail(reason); }
+  };
+  const saveFreeReply = async (message: FreeMessage) => {
+    if (!bundle) { notify("请先打开一个项目，再保存到项目文档"); return; }
+    const title = prompt("文档标题", `${freeBundle?.session.title || "自由创作"}片段`);
+    if (title === null) return;
+    try {
+      await api.saveFreeMessageAsArtifact({ messageId: message.id, projectId: bundle.project.id, title, kind: `free_note_${message.id}` });
+      setBundle(await api.getProject(bundle.project.id));
+      notify("回复已保存到项目核心文档");
+    } catch (reason) { fail(reason); }
+  };
+  const convertFreeToProject = async (kind: ProjectKind) => {
+    if (!freeBundle || freeConvertBusy) return;
+    const label = kind === "short" ? "短篇" : "长篇";
+    if (!confirm(`将“${freeBundle.session.title}”自动解析为${label}小说项目？\n系统会新建项目，不会覆盖现有项目。`)) return;
+    setFreeConvertBusy(true); setError("");
+    try {
+      const result = await api.createProjectFromFreeSession(freeBundle.session.id, kind);
+      setBundle(result);
+      setProjects((items) => [result.project, ...items.filter((item) => item.id !== result.project.id)]);
+      setWorkspace("project"); setProjectView("overview");
+      notify(`已从自由会话创建${label}项目：${result.project.title}`);
+    } catch (reason) { fail(reason); } finally { setFreeConvertBusy(false); }
   };
   const openWorkspace = async (next: Workspace) => {
     setWorkspace(next); setError("");
@@ -235,6 +366,10 @@ export function Studio() {
         setProfiles(await api.modelProfiles());
       }
       if (next === "conversations") setConversations(await api.conversations());
+      if (next === "free") {
+        const [modelItems] = await Promise.all([api.modelProfiles(), loadFree()]);
+        setProfiles(modelItems);
+      }
     } catch (reason) { fail(reason); }
   };
 
@@ -291,6 +426,7 @@ export function Studio() {
       <div className="new-buttons"><button onClick={() => openCreate("long")}>＋ 新建长篇</button><button className="secondary" onClick={() => openCreate("short")}>＋ 新建短篇</button></div>
       <nav className="main-nav">
         <button className={workspace === "project" ? "active" : ""} onClick={() => bundle ? setWorkspace("project") : undefined}>◫ 创作工作台</button>
+        <button className={workspace === "free" ? "active" : ""} onClick={() => void openWorkspace("free")}>✦ 自由创作</button>
         <button className={workspace === "scan" ? "active" : ""} onClick={() => void openWorkspace("scan")}>⌕ 扫榜研究</button>
         <button className={workspace === "skills" ? "active" : ""} onClick={() => void openWorkspace("skills")}>◇ Skill 管理</button>
         <button className={workspace === "models" ? "active" : ""} onClick={() => void openWorkspace("models")}>◎ 模型档案</button>
@@ -305,7 +441,7 @@ export function Studio() {
     <main className="workspace">
       {error && <div className="alert error"><span>{error}</span><button onClick={() => setError("")}>×</button></div>}
       {message && <div className="toast">{message}</div>}
-      {loading ? <div className="empty-state"><div className="spinner"></div><p>正在读取本地创作库…</p></div> : workspace === "project" ? renderProject() : workspace === "scan" ? renderScans() : workspace === "skills" ? renderSkills() : workspace === "models" ? renderModels() : workspace === "conversations" ? renderConversations() : renderTrash()}
+      {loading ? <div className="empty-state"><div className="spinner"></div><p>正在读取本地创作库…</p></div> : workspace === "project" ? renderProject() : workspace === "free" ? renderFree() : workspace === "scan" ? renderScans() : workspace === "skills" ? renderSkills() : workspace === "models" ? renderModels() : workspace === "conversations" ? renderConversations() : renderTrash()}
     </main>
 
     {createKind && <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && setCreateKind(null)}><form className="modal create-modal" onSubmit={submitProject}><header><div><span className="eyebrow">NEW {createKind === "short" ? "SHORT" : "LONG"} STORY</span><h2>建立{createKind === "short" ? "短篇" : "长篇"}小说项目</h2></div><button type="button" className="icon-button" onClick={() => setCreateKind(null)}>×</button></header><div className="form-grid">
@@ -328,10 +464,20 @@ export function Studio() {
       {createKind === "short" && projectForm.shortSpec && <><label>目标情绪<input value={projectForm.shortSpec.targetEmotion} onChange={(e) => setProjectForm({ ...projectForm, shortSpec: { ...projectForm.shortSpec!, targetEmotion: e.target.value } })}/></label><label>叙事视角<select value={projectForm.shortSpec.pointOfView} onChange={(e) => setProjectForm({ ...projectForm, shortSpec: { ...projectForm.shortSpec!, pointOfView: e.target.value } })}><option>第一人称</option><option>第三人称限知</option></select></label><label>分节数<input type="number" min={8} max={20} value={projectForm.shortSpec.sectionCount} onChange={(e) => setProjectForm({ ...projectForm, shortSpec: { ...projectForm.shortSpec!, sectionCount: Number(e.target.value) } })}/></label><label>工作流<select value={projectForm.shortSpec.workflowMode} onChange={(e) => setProjectForm({ ...projectForm, shortSpec: { ...projectForm.shortSpec!, workflowMode: e.target.value } })}><option value="guided">分步引导</option><option value="one_click">一键生成</option></select></label></>}
     </div><footer><button type="button" className="ghost" onClick={() => setCreateKind(null)}>取消</button><button className="primary" disabled={busy}>{busy ? "建立中…" : "建立项目"}</button></footer></form></div>}
 
-         {editingChapter && <div className="drawer-backdrop"><form className="chapter-drawer" onSubmit={saveChapter}><header><div><span className="eyebrow">VERSIONED EDITOR</span><h2>第 {editingChapter.chapterNo} {bundle?.project.kind === "short" ? "节" : "章"}</h2></div><button type="button" className="icon-button" onClick={() => setEditingChapter(null)}>×</button></header><div className="drawer-body"><section className="editor-fields"><label>标题<input value={chapterForm.title} onChange={(e) => setChapterForm({ ...chapterForm, title: e.target.value })}/></label><label>细纲<textarea rows={4} value={chapterForm.outline} onChange={(e) => setChapterForm({ ...chapterForm, outline: e.target.value })}/></label><label>正文<textarea className="manuscript-editor" rows={18} value={chapterForm.content} onChange={(e) => setChapterForm({ ...chapterForm, content: e.target.value })}/></label><label>摘要<textarea rows={3} value={chapterForm.summary} onChange={(e) => setChapterForm({ ...chapterForm, summary: e.target.value })}/></label></section><aside className="revision-panel"><h3>版本历史</h3><p>每次保存都会生成不可变版本。</p>{revisions.map((revision) => <div className="revision-item" key={revision.id}><b>v{revision.version}</b><span>{dateLabel(revision.createdAt)}</span><small>{revision.source} · {revision.wordCount} 字</small><button type="button" onClick={() => void restoreRevision(revision.id)}>恢复</button></div>)}{!revisions.length && <div className="muted-card">保存后会出现版本记录</div>}</aside></div><footer><div><button type="button" className="deslop-button" disabled={!editingChapter.content.trim() || deslopBusyChapterId !== null} title={editingChapter.content.trim() ? "调用当前激活的去 AI Skill，生成一个新版本" : "章节暂无正文"} onClick={() => void deslopChapter(editingChapter)}>{deslopBusyChapterId === editingChapter.id ? "处理中…" : "去 AI"}</button></div><div>{editingChapter.analysisStatus === "stale" && <button type="button" className="warning" disabled={busy} onClick={() => void reanalyze(editingChapter.id)}>重新分析摘要与记忆</button>}</div><div><button type="button" className="ghost" onClick={() => setEditingChapter(null)}>关闭</button><button className="primary" disabled={busy}>保存新版本</button></div></footer></form></div>}
+    {editingChapter && <div className="drawer-backdrop"><form className="chapter-drawer chapter-collab-drawer" onSubmit={saveChapter}><header><div><span className="eyebrow">AI COLLABORATIVE EDITOR</span><h2>第 {editingChapter.chapterNo} {bundle?.project.kind === "short" ? "节" : "章"} · AI 协作工坊</h2></div><button type="button" className="icon-button" onClick={() => setEditingChapter(null)}>×</button></header><div className="drawer-body chapter-collab-layout"><section className="editor-fields"><label>标题<input value={chapterForm.title} onChange={(e) => setChapterForm({ ...chapterForm, title: e.target.value })}/></label><label>细纲<textarea rows={4} value={chapterForm.outline} onChange={(e) => setChapterForm({ ...chapterForm, outline: e.target.value })}/></label><label>正文<textarea className="manuscript-editor" rows={18} value={chapterForm.content} onChange={(e) => setChapterForm({ ...chapterForm, content: e.target.value })}/></label><label>摘要<textarea rows={3} value={chapterForm.summary} onChange={(e) => setChapterForm({ ...chapterForm, summary: e.target.value })}/></label></section><aside className="chapter-side-panel"><section className="chapter-ai-panel"><div className="chapter-ai-title"><div><span className="eyebrow">CHAPTER COPILOT</span><h3>和 AI 讨论这一章</h3></div><span>{chapterAiBusy ? "思考中…" : "默认模型"}</span></div><div className="chapter-ai-quick"><button type="button" onClick={() => void askChapterAi("consult", "请检查这一章的剧情因果、人物动机、节奏和章末钩子，指出最需要修改的三个问题。")}>检查问题</button><button type="button" onClick={() => void askChapterAi("consult", "请在不改变剧情事实的前提下，给出对白、动作和场景细节的具体润色建议。")}>润色建议</button><button type="button" onClick={() => void askChapterAi("rewrite", "请根据当前细纲和正文生成一版完整修改稿，强化冲突、节奏和章末钩子。")}>生成完整修改稿</button></div><div className="chapter-ai-chat">{chapterAiHistory.map((item, index) => <article className={item.role} key={`${item.role}-${index}`}><b>{item.role === "user" ? "你" : "AI"}</b><p>{item.content}</p></article>)}{!chapterAiHistory.length && <div className="chapter-ai-empty">AI 会自动读取当前编辑器内容和项目设定。可以先询问建议，再生成完整修改稿。</div>}{chapterAiBusy && <div className="chapter-ai-thinking"><i></i>正在分析当前章节…</div>}</div>{chapterAiProposal && <div className="chapter-ai-proposal"><div><b>本轮建议</b><small>{chapterAiProposal.provider}{chapterAiProposal.tokens ? ` · ${chapterAiProposal.tokens} tokens` : ""}</small></div>{chapterAiProposal.changes.length > 0 && <ul>{chapterAiProposal.changes.map((change, index) => <li key={`${change}-${index}`}>{change}</li>)}</ul>}{(chapterAiProposal.proposedTitle || chapterAiProposal.proposedOutline || chapterAiProposal.proposedContent || chapterAiProposal.proposedSummary) && <button type="button" className="primary" onClick={applyChapterAiProposal}>应用到编辑器</button>}</div>}<div className="chapter-ai-composer"><textarea rows={3} value={chapterAiInput} onChange={(event) => setChapterAiInput(event.target.value)} placeholder="例如：保留结尾，但让男女主这场争执更克制…" onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void askChapterAi("consult"); } }}/><div><button type="button" className="ghost" disabled={chapterAiBusy || !chapterAiInput.trim()} onClick={() => void askChapterAi("consult")}>询问建议</button><button type="button" className="primary accent" disabled={chapterAiBusy || !chapterAiInput.trim()} onClick={() => void askChapterAi("rewrite")}>生成修改稿</button></div></div></section><section className="revision-panel"><h3>版本历史</h3><p>AI 修改只有应用并保存后才会生成新版本。</p>{revisions.map((revision) => <div className="revision-item" key={revision.id}><b>v{revision.version}</b><span>{dateLabel(revision.createdAt)}</span><small>{revision.source} · {revision.wordCount} 字</small><button type="button" onClick={() => void restoreRevision(revision.id)}>恢复</button></div>)}{!revisions.length && <div className="muted-card">保存后会出现版本记录</div>}</section></aside></div><footer><div><button type="button" className="deslop-button" disabled={!editingChapter.content.trim() || deslopBusyChapterId !== null} title={editingChapter.content.trim() ? "调用当前激活的去 AI Skill，生成一个新版本" : "章节暂无正文"} onClick={() => void deslopChapter(editingChapter)}>{deslopBusyChapterId === editingChapter.id ? "处理中…" : "去 AI"}</button></div><div>{editingChapter.analysisStatus === "stale" && <button type="button" className="warning" disabled={busy} onClick={() => void reanalyze(editingChapter.id)}>重新分析摘要与记忆</button>}</div><div><button type="button" className="ghost" onClick={() => setEditingChapter(null)}>关闭</button><button className="primary" disabled={busy}>保存新版本</button></div></footer></form></div>}
 
     {activeArtifact && <div className="drawer-backdrop" onMouseDown={(event) => event.target === event.currentTarget && setActiveArtifact(null)}><div className="document-drawer"><header><div><span className="eyebrow">DOCUMENT · V{activeArtifact.version}</span><h2>{activeArtifact.title}</h2></div><button className="icon-button" onClick={() => setActiveArtifact(null)}>×</button></header><pre>{activeArtifact.content}</pre></div></div>}
   </div>;
+
+  function renderFree() {
+    const session = freeBundle?.session;
+    const modeLabels: Record<FreeMode, string> = { inspiration: "灵感陪练", editor: "编辑诊断", structure: "结构推演" };
+    const contextLabels: Record<FreeContextType, string> = { none: "不绑定项目", project: "当前项目", story_bible: "故事圣经", master_outline: "全书大纲", latest_chapter: "最近章节", custom: "自定义资料" };
+    return <><header className="topbar"><div><span className="eyebrow">FREE CREATION STUDIO</span><h1>自由创作</h1><p>先聊天、再整理；灵感可以随时沉淀为项目文档。</p></div><div className="top-actions"><input className="free-new-title" value={freeDraftTitle} onChange={(event) => setFreeDraftTitle(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") void createFree(); }} /><button className="primary" onClick={() => void createFree()}>＋ 新建会话</button>{session && <><button className="ghost" disabled={freeConvertBusy} onClick={() => void convertFreeToProject("long")}>{freeConvertBusy ? "解析中…" : "转为长篇项目"}</button><button className="primary accent" disabled={freeConvertBusy} onClick={() => void convertFreeToProject("short")}>{freeConvertBusy ? "解析中…" : "转为短篇项目"}</button><button className="ghost" onClick={() => void api.exportFreeSession(session.id).then((path) => path && notify(`已导出到 ${path}`)).catch(fail)}>导出 Markdown</button></>}</div></header><div className="content-area free-layout">
+      <aside className="free-sessions"><div className="free-panel-head"><b>我的会话</b><span>{freeSessions.length}</span></div><div className="free-session-list">{freeSessions.map((item) => <article key={item.id} className={session?.id === item.id ? "selected" : ""}><button onClick={() => void api.freeSession(item.id).then(setFreeBundle).catch(fail)}><span>{item.pinned ? "📌 " : ""}{item.title}</span><small>{item.lastMessagePreview || "还没有消息"} · {dateLabel(item.updatedAt)}</small></button><button className="free-session-delete" aria-label="删除会话" onClick={() => void deleteFreeSession(item)}>×</button></article>)}{!freeSessions.length && <div className="muted-card">还没有自由创作会话，点击右上角开始。</div>}</div></aside>
+      <section className="free-chat-panel">{session ? <><div className="free-chat-head"><div><input value={session.title} onChange={(event) => setFreeBundle((current) => current ? { ...current, session: { ...current.session, title: event.target.value } } : current)} onBlur={() => void updateFree({ title: session.title })}/><p>{modeLabels[session.mode]} · {contextLabels[session.contextType]}{session.projectId ? ` · ${projects.find((item) => item.id === session.projectId)?.title || "项目"}` : ""}</p></div><button className="danger-link" onClick={() => void deleteFreeSession(session)}>删除会话</button></div><div className="free-messages">{freeBundle?.messages.map((item) => <article className={`free-message ${item.role}`} key={item.id}><div className="free-avatar">{item.role === "user" ? "我" : "AI"}</div><div className="free-message-body"><div className="free-message-meta"><span>{item.role === "user" ? "你" : item.providerName || "助手"}</span><time>{dateLabel(item.createdAt)}</time></div><pre>{item.content}</pre><div className="free-message-actions"><button onClick={() => void navigator.clipboard?.writeText(item.content).then(() => notify("已复制消息"))}>复制</button>{item.role === "assistant" && <><button onClick={() => void saveFreeReply(item)}>保存到项目</button></>}<button className="danger-link" onClick={() => void deleteFreeMessage(item)}>删除</button></div></div></article>)}{!freeBundle?.messages.length && <div className="free-welcome"><span className="eyebrow">START WITH A QUESTION</span><h2>把还没成形的想法说出来</h2><p>可以让 AI 发散灵感、诊断一段文字，也可以把当前项目的大纲和人物设定带进来继续讨论。</p><div><button onClick={() => setFreeInput("帮我围绕当前设定提出三个有冲突的开篇场景")}>生成开篇场景</button><button onClick={() => setFreeInput("请检查当前故事最薄弱的因果链，并给出修补方案")}>检查故事结构</button></div></div>}</div><form className="free-composer" onSubmit={(event) => { event.preventDefault(); void sendFree(); }}><textarea rows={3} value={freeInput} onChange={(event) => setFreeInput(event.target.value)} placeholder="输入你的想法、问题或一段文字……（Enter 发送，Shift+Enter 换行）" onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void sendFree(); } }} /><div><span>{freeBusy ? "AI 正在思考…" : "消息会保存到本地会话"}</span><button className="primary" disabled={freeBusy || !freeInput.trim()}>{freeBusy ? "生成中…" : "发送"}</button></div></form></> : <div className="empty-state"><h2>开始一场自由创作</h2><p>右上角新建会话，选择模型后即可开始。</p></div>}</section>
+      {session && <aside className="free-context-panel"><div className="free-panel-head"><b>创作控制</b><span>实时保存</span></div><label>创作模式<select value={session.mode} onChange={(event) => void updateFree({ mode: event.target.value as FreeMode })}><option value="inspiration">灵感陪练</option><option value="editor">编辑诊断</option><option value="structure">结构推演</option></select></label><label>模型档案<select value={session.modelProfileId || ""} onChange={(event) => void updateFree({ modelProfileId: event.target.value || null })}><option value="">默认模型</option>{profiles.map((profile) => <option value={profile.id} key={profile.id}>{profile.name}{profile.isDefault ? "（默认）" : ""}</option>)}</select></label><label>上下文<select value={session.contextType} onChange={(event) => void updateFree({ contextType: event.target.value as FreeContextType })}><option value="none">不绑定项目</option><option value="project">当前项目资料</option><option value="story_bible">故事圣经</option><option value="master_outline">全书大纲</option><option value="latest_chapter">最近章节</option><option value="custom">自定义资料</option></select></label>{session.contextType !== "none" && <label>绑定项目<select value={session.projectId || ""} onChange={(event) => void updateFree({ projectId: event.target.value || null })}><option value="">请选择项目</option>{projects.map((project) => <option value={project.id} key={project.id}>{project.title}</option>)}</select></label>}{session.contextType === "custom" && <label>自定义资料<textarea rows={8} value={session.customContext} onChange={(event) => setFreeBundle((current) => current ? { ...current, session: { ...current.session, customContext: event.target.value } } : current)} onBlur={() => void updateFree({ customContext: session.customContext })} placeholder="粘贴人物卡、设定或参考资料" /></label>}<label className="check"><input type="checkbox" checked={session.pinned} onChange={(event) => void updateFree({ pinned: event.target.checked })}/>置顶会话</label><div className="free-context-note">提示：上下文只会作为本次会话的创作参考，不会自动覆盖项目原文。AI 回复可以手动保存为核心文档。</div></aside>}</div></>;
+  }
 
   function renderProject() {
     if (!bundle) return <div className="empty-state"><h2>建立你的第一部小说</h2><p>选择左侧“新建长篇”或“新建短篇”开始。</p></div>;
@@ -367,12 +513,13 @@ export function Studio() {
         <ol>
           <li>点击上方官网链接，在浏览器中登录你本人的账号。</li>
           <li>按 <kbd>F12</kbd>（部分电脑需要 <kbd>Fn</kbd> + <kbd>F12</kbd>）打开开发者工具，选择“网络 / Network”。</li>
+          {adapterMode === "zhipu_web" && <li className="token-debug-warning">如果页面一打开就停在 <code>debugger</code>，这是智谱网页的反调试脚本：点击顶部“继续运行 / Resume”，或按 <kbd>F8</kbd>；再按 <kbd>Ctrl</kbd> + <kbd>F8</kbd> 关闭断点暂停，不要在 Console 中执行网页脚本。</li>}
           <li>在筛选框输入 <code>{requestKeyword}</code>，然后回到网页发送一条简短测试消息。</li>
           <li>选中地址包含 <code>{endpoint}</code> 的请求，打开“标头 / Headers”。</li>
           <li>在“请求标头 / Request Headers”中找到 <code>Authorization: Bearer …</code>，只复制 <code>Bearer</code> 后面的完整内容。</li>
           <li>回到本页面，把内容粘贴到“Bearer 令牌”，保存档案并设为默认模型。</li>
         </ol>
-        <p>如果没有找到请求，请确认 Network 录制按钮为红色、清空筛选后重新发送消息，或刷新官网再试。</p>
+        <p>如果没有找到请求，请确认 Network 录制按钮为红色、清空筛选后重新发送消息，或刷新官网再试。智谱页面反复停在 debug 时，只需重复“F8 继续运行 + Ctrl+F8 关闭断点”，不需要修改网页代码。</p>
         <div className="token-security">令牌等同于登录凭据：仅使用本人账号，不要截图、发给他人或粘贴到聊天窗口。令牌过期后需要重新登录并按上述步骤获取。</div>
         <a className="official-link" href={officialUrl} target="_blank" rel="noreferrer">打开官网重新登录：{officialUrl} ↗</a>
       </div>

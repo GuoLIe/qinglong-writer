@@ -1,7 +1,8 @@
 import type {
   BrowserSessionStatus, ChapterRevision, CreateProjectInput, CreateScanJobInput, EngineInfo, ModelConversation, ModelProfile,
   PremiseAssistInput, PremiseAssistResponse, ProjectBundle, SaveModelProfileInput, SaveSkillDraftInput, ScanBundle, ScanJob, SkillDefinition,
-  DeslopChapterInput, SkillUpdateResult, SkillVersion, StoryProject, TrashItem, UpdateChapterInput,
+  DeslopChapterInput, SkillUpdateResult, SkillVersion, StoryProject, TrashItem, UpdateChapterInput, ChapterAssistInput, ChapterAssistResponse, FreeSession, FreeSessionBundle,
+  CreateFreeSessionInput, UpdateFreeSessionInput,
 } from "./types";
 
 export interface DesktopModelSettings { baseUrl: string; model: string; providerName: string; adapterMode: "openai" | "deepseek_web" | "zhipu_web"; hasApiKey: boolean; apiKey?: string; requestIntervalMs: number; }
@@ -23,6 +24,7 @@ export const api = {
   restoreChapterRevision: (chapterId: string, revisionId: string) => invoke<ProjectBundle>("restore_chapter_revision", { chapterId, revisionId }),
   reanalyzeChapter: (chapterId: string) => invoke<ProjectBundle>("reanalyze_chapter", { chapterId }),
   deslopChapter: (input: DeslopChapterInput) => invoke<ProjectBundle>("deslop_chapter", { input }),
+  assistChapter: (input: ChapterAssistInput) => invoke<ChapterAssistResponse>("assist_chapter", { input }),
   remove: (entityType: string, entityId: string) => invoke<void>("delete_entity", { entityType, entityId }),
   trash: () => invoke<TrashItem[]>("list_trash"),
   restoreTrash: (trashId: string) => invoke<void>("restore_trash_item", { trashId }),
@@ -33,6 +35,16 @@ export const api = {
   conversations: () => invoke<ModelConversation[]>("list_model_conversations"),
   deleteConversation: (conversationId: string) => invoke<void>("delete_model_conversation", { conversationId }),
   clearConversations: () => invoke<void>("clear_model_conversations"),
+  freeSessions: () => invoke<FreeSession[]>("list_free_sessions"),
+  createFreeSession: (input: CreateFreeSessionInput) => invoke<FreeSessionBundle>("create_free_session", { input }),
+  freeSession: (sessionId: string) => invoke<FreeSessionBundle>("get_free_session", { sessionId }),
+  updateFreeSession: (sessionId: string, input: UpdateFreeSessionInput) => invoke<FreeSession>("update_free_session", { sessionId, input }),
+  sendFreeMessage: (sessionId: string, content: string) => invoke<FreeSessionBundle>("send_free_message", { input: { sessionId, content } }),
+  createProjectFromFreeSession: (sessionId: string, kind: "long" | "short") => invoke<ProjectBundle>("create_project_from_free_session", { sessionId, kind }),
+  deleteFreeSession: (sessionId: string) => invoke<void>("delete_free_session", { sessionId }),
+  deleteFreeMessage: (messageId: string) => invoke<void>("delete_free_message", { messageId }),
+  saveFreeMessageAsArtifact: (input: { messageId: string; projectId: string; title: string; kind: string }) => invoke<void>("save_free_message_as_artifact", { input }),
+  exportFreeSession: (sessionId: string) => invoke<string | null>("export_free_session", { sessionId }),
   openOfficialUrl: (url: string) => invoke<void>("open_official_url", { url }),
   skills: () => invoke<SkillDefinition[]>("list_skills"),
   skillVersions: (skillId: string) => invoke<SkillVersion[]>("list_skill_versions", { skillId }),

@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1920, height=1080" />
+    <title>青龙小说助手｜真正免费的 AI 写作工作台</title>
+    <script src="https://cdn.jsdelivr.net/npm/gsap@3.14.2/dist/gsap.min.js"></script>
+    <style>
+      @font-face { font-family: "Microsoft YaHei"; src: local("Microsoft YaHei"); }
+      @font-face { font-family: "PingFang SC"; src: local("PingFang SC"); }
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      html, body { width: 1920px; height: 1080px; overflow: hidden; background: #0e1f17; }
+      body { font-family: "Microsoft YaHei", "PingFang SC", Arial, sans-serif; color: #eff4ef; }
+      #root { position: relative; width: 1920px; height: 1080px; overflow: hidden; }
+      .clip { position: absolute; inset: 0; width: 100%; height: 100%; overflow: hidden; }
+      .bg { position: absolute; inset: 0; background: #0e1f17; }
+      .grain { position: absolute; inset: 0; opacity: .12; background-image: radial-gradient(#fff 0.7px, transparent 0.7px); background-size: 7px 7px; }
+      .scene-inner { position: relative; width: 100%; height: 100%; padding: 86px 118px; }
+      .eyebrow { color: #b8d2bd; font-size: 16px; font-weight: 800; letter-spacing: .24em; }
+      .kicker { color: #e9ca88; font-size: 18px; font-weight: 800; letter-spacing: .14em; }
+      h1 { margin-top: 18px; max-width: 1040px; font-size: 88px; line-height: 1.08; letter-spacing: -.04em; }
+      h2 { margin-top: 16px; font-size: 46px; line-height: 1.15; letter-spacing: -.03em; }
+      p { color: #bfd0c3; font-size: 26px; line-height: 1.55; }
+      .gold { color: #e8c77b; }
+      .accent-line { width: 320px; height: 8px; margin-top: 34px; border-radius: 8px; background: #e4be70; }
+      .pill { display: inline-flex; align-items: center; gap: 9px; padding: 11px 17px; border: 1px solid #648773; border-radius: 999px; color: #dce9de; background: #264534; font-size: 18px; }
+      .pill::before { content: ""; width: 10px; height: 10px; border-radius: 50%; background: #7bc08c; box-shadow: 0 0 0 5px #7bc08c25; }
+      .hero-lockup { position: absolute; left: 118px; bottom: 150px; display: flex; gap: 24px; align-items: center; }
+      .logo-mark { display: grid; place-items: center; width: 88px; height: 88px; border: 2px solid #a4c2aa; border-radius: 22px; color: #e9c879; background: linear-gradient(145deg, #2c533d, #142b20); font-family: Georgia, serif; font-size: 48px; }
+      .brand-name { font-size: 26px; font-weight: 800; letter-spacing: .08em; }
+      .brand-sub { margin-top: 7px; color: #8ea997; font-size: 13px; letter-spacing: .28em; }
+      .shot { position: absolute; left: 118px; top: 200px; width: 1684px; height: 790px; padding: 12px; border: 1px solid #d5e0d7; border-radius: 23px; background: #e5e8e2; box-shadow: 0 30px 80px #0006; }
+      .shot img { display: block; width: 100%; height: 100%; object-fit: cover; border-radius: 14px; }
+      .shot-label { position: absolute; left: 152px; top: 152px; z-index: 2; padding: 12px 16px; border-radius: 8px; color: #183124; background: #e6c178; font-size: 18px; font-weight: 800; letter-spacing: .08em; }
+      .side-copy { position: absolute; right: 116px; top: 92px; z-index: 3; width: 530px; padding: 25px 28px; border: 1px solid #6a8d75; border-radius: 17px; background: #173325; box-shadow: 0 20px 50px #0004; }
+      .side-copy h2 { margin-top: 10px; font-size: 37px; }
+      .side-copy p { margin-top: 14px; font-size: 20px; }
+      .callouts { display: grid; gap: 11px; margin-top: 22px; }
+      .callout { display: grid; grid-template-columns: 14px 1fr; gap: 12px; align-items: start; color: #d9e6db; font-size: 20px; line-height: 1.4; }
+      .callout i { width: 14px; height: 14px; margin-top: 7px; border-radius: 50%; background: #e2bd72; }
+      .free-badge { position: absolute; right: 125px; bottom: 150px; z-index: 3; padding: 20px 25px; border-radius: 15px; color: #143023; background: #e8c67d; font-size: 26px; font-weight: 900; box-shadow: 0 12px 30px #0004; }
+      .scene5 .scene-inner { padding-top: 92px; }
+      .scene5 h1 { max-width: 900px; font-size: 72px; }
+      .scene5 p { max-width: 910px; margin-top: 25px; font-size: 28px; }
+      .cta-button { display: inline-block; margin-top: 32px; padding: 16px 26px; border-radius: 11px; color: #1c3024; background: #e4be70; font-size: 24px; font-weight: 900; }
+      .mini-proof { position: absolute; right: 122px; bottom: 130px; width: 520px; padding: 25px; border: 1px solid #54755f; border-radius: 15px; background: #183527; }
+      .mini-proof strong { display: block; color: #e7c67d; font-size: 58px; font-family: Georgia, serif; }
+      .mini-proof span { display: block; margin-top: 4px; color: #b7caba; font-size: 18px; }
+      .subtitle { position: absolute; inset: auto 110px 38px; z-index: 12; display: flex; align-items: center; justify-content: center; width: auto; height: 76px; padding: 14px 28px; border: 1px solid #6a8d75; border-radius: 14px; color: #f6f7f1; background: #10291ee8; box-shadow: 0 14px 35px #0005; text-align: center; font-size: 31px; font-weight: 700; line-height: 1.35; letter-spacing: .04em; pointer-events: none; }
+    </style>
+  </head>
+  <body>
+    <div id="root" data-composition-id="main" data-start="0" data-duration="30.4" data-width="1920" data-height="1080">
+      <div id="scene-hook" class="clip" data-start="0" data-duration="4.2" data-track-index="1">
+        <div class="bg"></div><div class="grain"></div>
+        <div class="scene-inner">
+          <span class="eyebrow">青龙小说助手 · DESKTOP STUDIO</span>
+          <h1 id="hook-title">让写作真正<br /><span class="gold">免费</span>起来</h1>
+          <p id="hook-copy">不买 API，也能先把灵感变成可读、可改、可恢复的正文。</p>
+          <div class="accent-line" id="hook-line"></div>
+          <div class="hero-lockup" id="hook-brand"><div class="logo-mark">青</div><div><div class="brand-name">青龙小说助手</div><div class="brand-sub">LOCAL · CREATIVE · RECOVERABLE</div></div></div>
+          <span class="pill" id="hook-pill" style="position:absolute;right:126px;bottom:92px">内置演示引擎 · 无需付费模型密钥</span>
+        </div>
+      </div>
+      <div id="scene-free" class="clip" data-start="4.2" data-duration="5.2" data-track-index="1">
+        <div class="bg" style="background:#f4f3ee"></div>
+        <div class="shot" id="free-shot"><img src="assets/free-creation.png" alt="自由创作工作台截图" /></div>
+        <div class="shot-label">01 · 自由创作</div>
+        <div class="side-copy" id="free-copy">
+          <span class="kicker">真正免费体验</span><h2>先聊天，再整理</h2>
+          <p>未配置模型时，系统也能用内置演示引擎跑通写作流程。</p>
+          <div class="callouts"><div class="callout"><i></i><span>灵感陪练：把一句话扩成开篇场景</span></div><div class="callout"><i></i><span>结构推演：让 AI 诊断因果链</span></div><div class="callout"><i></i><span>一键保存：沉淀为项目文档</span></div></div>
+        </div>
+        <div class="free-badge" id="free-badge">不买 API，也能先写起来</div>
+      </div>
+      <div id="scene-model" class="clip" data-start="9.4" data-duration="4.5" data-track-index="1">
+        <div class="bg" style="background:#f4f3ee"></div>
+        <div class="shot" id="model-shot"><img src="assets/model-profiles.png" alt="模型档案截图" /></div>
+        <div class="shot-label">02 · 模型档案</div>
+        <div class="side-copy" id="model-copy">
+          <span class="kicker">按需接入</span><h2>想升级，再接模型</h2>
+          <p>OpenAI 兼容接口、DeepSeek 网页反代、智谱清言网页反代，都能按 Skill 绑定。</p>
+          <div class="callouts"><div class="callout"><i></i><span>模型档案可切换，写作流程不被锁死</span></div><div class="callout"><i></i><span>调用间隔统一节流，访问令牌隔离保存</span></div></div>
+        </div>
+      </div>
+      <div id="scene-long" class="clip" data-start="13.9" data-duration="5.6" data-track-index="1">
+        <div class="bg" style="background:#f4f3ee"></div>
+        <div class="shot" id="long-shot"><img src="assets/long-story-progress.png" alt="长篇创作进度截图" /></div>
+        <div class="shot-label">03 · 长篇创作工作台</div>
+        <div class="side-copy" id="long-copy">
+          <span class="kicker">工程化写作</span><h2>从故事圣经到逐章正文</h2>
+          <p>阶段推进、结构化记忆、质量审稿，写长篇不再靠“写到哪算哪”。</p>
+          <div class="callouts"><div class="callout"><i></i><span>55% 进度 · 48/120 章 · 8.9 万字</span></div><div class="callout"><i></i><span>每次生成和人工修改都保留版本</span></div></div>
+        </div>
+      </div>
+      <div id="scene-rank" class="clip" data-start="19.5" data-duration="5.1" data-track-index="1">
+        <div class="bg" style="background:#f4f3ee"></div>
+        <div class="shot" id="rank-shot"><img src="assets/rank-research.png" alt="公开榜单研究截图" /></div>
+        <div class="shot-label">04 · 扫榜研究</div>
+        <div class="side-copy" id="rank-copy">
+          <span class="kicker">写之前先研究</span><h2>公开榜单，直接变成资料</h2>
+          <p>隔离 Chrome 采集公开榜单，生成结构化条目与趋势报告，还能挂接到小说工程。</p>
+          <div class="callouts"><div class="callout"><i></i><span>起点 · 番茄 · 七猫 · 晋江 · 刺猬猫</span></div><div class="callout"><i></i><span>限速采集，遇到登录/验证码按规则处理</span></div></div>
+        </div>
+      </div>
+      <div id="scene-final" class="clip" data-start="24.6" data-duration="5.8" data-track-index="1">
+        <div class="bg"></div><div class="grain"></div>
+        <div class="scene-inner scene5">
+          <span class="eyebrow">LOCAL FIRST · BUILT FOR WRITERS</span>
+          <h1 id="final-title">把每一个想法，<br /><span class="gold">落地成正文</span></h1>
+          <p id="final-copy">本地 SQLite · 可恢复版本 · Skill 管理 · TXT 导出<br />先免费体验，再按需接入你自己的模型。</p>
+          <div class="cta-button" id="final-cta">现在就开始：青龙小说助手</div>
+          <div class="mini-proof" id="final-proof"><strong>0 元起步</strong><span>未配置模型，也能体验核心写作流程</span></div>
+        </div>
+      </div>
+      <audio id="voice-01" src="assets/voice-male/01.mp3" data-start="0.2" data-duration="3.672" data-track-index="10" data-volume="1" preload="auto"></audio>
+      <audio id="voice-02" src="assets/voice-male/02.mp3" data-start="4.35" data-duration="4.752" data-track-index="10" data-volume="1" preload="auto"></audio>
+      <audio id="voice-03" src="assets/voice-male/03.mp3" data-start="9.55" data-duration="4.056" data-track-index="10" data-volume="1" preload="auto"></audio>
+      <audio id="voice-04" src="assets/voice-male/04.mp3" data-start="14.05" data-duration="5.112" data-track-index="10" data-volume="1" preload="auto"></audio>
+      <audio id="voice-05" src="assets/voice-male/05.mp3" data-start="19.65" data-duration="4.68" data-track-index="10" data-volume="1" preload="auto"></audio>
+      <audio id="voice-06" src="assets/voice-male/06.mp3" data-start="24.75" data-duration="5.28" data-track-index="10" data-volume="1" preload="auto"></audio>
+      <div id="subtitle-01" class="clip subtitle" data-start="0.2" data-duration="3.672" data-track-index="20">青龙小说助手，面向作者的本地 AI 写作工作站。</div>
+      <div id="subtitle-02" class="clip subtitle" data-start="4.35" data-duration="4.752" data-track-index="20">不买 API，也能用内置演示引擎，免费跑通灵感、结构和成文。</div>
+      <div id="subtitle-03" class="clip subtitle" data-start="9.55" data-duration="4.056" data-track-index="20">需要更强效果时，再接入自己的模型，按 Skill 灵活切换。</div>
+      <div id="subtitle-04" class="clip subtitle" data-start="14.05" data-duration="5.112" data-track-index="20">从故事圣经到逐章正文，进度、记忆、审稿和版本全程可追踪。</div>
+      <div id="subtitle-05" class="clip subtitle" data-start="19.65" data-duration="4.68" data-track-index="20">写之前先研究公开榜单，把题材与趋势直接沉淀为创作资料。</div>
+      <div id="subtitle-06" class="clip subtitle" data-start="24.75" data-duration="5.28" data-track-index="20">本地保存、可恢复、可导出。青龙小说助手，零元起步，先写起来。</div>
+    </div>
+    <script>
+      window.__timelines = window.__timelines || {};
+      const tl = gsap.timeline({ paused: true });
+      const enter = (selector, vars, at) => tl.from(selector, { ...vars, ease: "power3.out", duration: vars.duration || 0.7 }, at);
+      enter("#hook-title", { opacity: 0, y: 44 }, 0.25);
+      enter("#hook-copy", { opacity: 0, y: 28 }, 0.9);
+      enter("#hook-line", { opacity: 0, scaleX: 0, transformOrigin: "left center" }, 1.45);
+      enter("#hook-brand", { opacity: 0, y: 28 }, 1.8);
+      enter("#hook-pill", { opacity: 0, y: 20 }, 2.2);
+      enter("#free-shot", { opacity: 0, x: -40 }, 4.25);
+      enter("#free-copy", { opacity: 0, x: 44 }, 4.6);
+      enter("#free-badge", { opacity: 0, y: 26 }, 8.35);
+      enter("#model-shot", { opacity: 0, x: -40 }, 9.45);
+      enter("#model-copy", { opacity: 0, x: 44 }, 9.8);
+      enter("#long-shot", { opacity: 0, x: -40 }, 13.95);
+      enter("#long-copy", { opacity: 0, x: 44 }, 14.35);
+      enter("#rank-shot", { opacity: 0, x: -40 }, 19.55);
+      enter("#rank-copy", { opacity: 0, x: 44 }, 19.95);
+      enter("#final-title", { opacity: 0, y: 42 }, 24.8);
+      enter("#final-copy", { opacity: 0, y: 25 }, 25.35);
+      enter("#final-cta", { opacity: 0, y: 25 }, 26.0);
+      enter("#final-proof", { opacity: 0, x: 40 }, 26.35);
+      enter("#subtitle-01", { opacity: 0, y: 12 }, 0.25);
+      enter("#subtitle-02", { opacity: 0, y: 12 }, 4.4);
+      enter("#subtitle-03", { opacity: 0, y: 12 }, 9.6);
+      enter("#subtitle-04", { opacity: 0, y: 12 }, 14.1);
+      enter("#subtitle-05", { opacity: 0, y: 12 }, 19.7);
+      enter("#subtitle-06", { opacity: 0, y: 12 }, 24.8);
+      window.__timelines["main"] = tl;
+    </script>
+  </body>
+</html>
