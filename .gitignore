@@ -42,6 +42,8 @@ yarn-error.log*
 /promo-video/
 /软著申请文档/
 /HANDOFF.md
+/.public-release-upload/
+/.public-release-upload-clean/
 **/renders/
 **/snapshots/
 **/capture/
