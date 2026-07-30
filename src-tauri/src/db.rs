@@ -482,6 +482,38 @@ pub fn get_project(connection: &Connection, project_id: &str) -> Result<StoryPro
         .ok_or_else(|| "小说项目不存在".to_string())
 }
 
+pub fn list_video_character_memory(connection: &Connection, project_id: &str) -> Result<Vec<MemoryItem>, String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT * FROM memory_items m
+             WHERE project_id = ? AND type = 'character'
+               AND NOT EXISTS (
+                 SELECT 1 FROM trash_items t
+                 WHERE t.entity_type = 'memory' AND t.entity_id = m.id
+               )
+             ORDER BY importance DESC, chapter_no ASC, created_at ASC",
+        )
+        .map_err(|error| error.to_string())?;
+    let mapped = statement
+        .query_map([project_id], |row| {
+            Ok(MemoryItem {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                chapter_no: row.get(2)?,
+                r#type: row.get(3)?,
+                title: row.get(4)?,
+                content: row.get(5)?,
+                state: row.get(6)?,
+                importance: row.get(7)?,
+                created_at: row.get(8)?,
+            })
+        })
+        .map_err(|error| error.to_string())?;
+    mapped
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())
+}
+
 pub fn get_bundle(connection: &Connection, project_id: &str, engine: EngineInfo) -> Result<ProjectBundle, String> {
     let project = get_project(connection, project_id)?;
     let artifacts = {

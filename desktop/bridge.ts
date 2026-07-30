@@ -2,7 +2,7 @@ import type {
   BrowserSessionStatus, ChapterRevision, CreateProjectInput, CreateScanJobInput, EngineInfo, ModelConversation, ModelProfile,
   PremiseAssistInput, PremiseAssistResponse, ProjectBundle, SaveModelProfileInput, SaveSkillDraftInput, ScanBundle, ScanJob, SkillDefinition,
   DeslopChapterInput, SkillUpdateResult, SkillVersion, StoryProject, TrashItem, UpdateChapterInput, ChapterAssistInput, ChapterAssistResponse, FreeSession, FreeSessionBundle,
-  CreateFreeSessionInput, UpdateFreeSessionInput,
+  CreateFreeSessionInput, UpdateFreeSessionInput, ToonflowServiceStatus, ToonflowSyncResult, VideoWorkbench,
 } from "./types";
 
 export interface DesktopModelSettings { baseUrl: string; model: string; providerName: string; adapterMode: "openai" | "deepseek_web" | "zhipu_web"; hasApiKey: boolean; apiKey?: string; requestIntervalMs: number; }
@@ -62,6 +62,11 @@ export const api = {
   browserStatus: () => invoke<BrowserSessionStatus>("get_browser_status"),
   launchBrowser: () => invoke<BrowserSessionStatus>("launch_scan_browser"),
   exportNovel: (projectId: string) => invoke<string | null>("export_novel", { projectId }),
+  videoWorkbench: (projectId: string) => invoke<VideoWorkbench>("get_video_workbench", { projectId }),
+  exportToonflowPackage: (projectId: string) => invoke<string | null>("export_toonflow_package", { projectId }),
+  checkToonflowService: (baseUrl: string) => invoke<ToonflowServiceStatus>("check_toonflow_service", { baseUrl }),
+  syncProjectToToonflow: (projectId: string, baseUrl: string, username: string, password: string) =>
+    invoke<ToonflowSyncResult>("sync_project_to_toonflow", { projectId, baseUrl, username, password }),
 };
 
 export async function getDesktopModelSettings() { return invoke<DesktopModelSettings>("get_model_settings"); }
