@@ -4,6 +4,7 @@ mod deepseek_web;
 mod engine;
 mod models;
 mod scan;
+mod toonflow;
 mod zhipu_web;
 
 use db::AppState;
@@ -474,7 +475,10 @@ pub fn run() {
             get_model_settings, save_model_settings,
             list_skills, list_skill_versions, save_skill_draft, publish_skill_version, activate_skill_version, set_skill_enabled, check_skill_updates,
             create_scan_job, list_scan_jobs, get_scan_bundle, scan::run_scan_job, scan::cancel_scan_job, attach_scan_report,
-            browser::get_browser_status, browser::launch_scan_browser, export_novel, export_free_session
+            browser::get_browser_status, browser::launch_scan_browser,
+            toonflow::get_video_workbench, toonflow::export_toonflow_package,
+            toonflow::check_toonflow_service, toonflow::sync_project_to_toonflow,
+            export_novel, export_free_session
         ])
         .run(tauri::generate_context!())
         .expect("青龙小说助手启动失败");

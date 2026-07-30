@@ -59,3 +59,55 @@ export interface ScanEntry { id: string; jobId: string; rank: number; bookId: st
 export interface ScanReport { id: string; jobId: string; title: string; content: string; qualityStatus: string; validCount: number; createdAt: string; }
 export interface ScanBundle { job: ScanJob; entries: ScanEntry[]; report: ScanReport | null; }
 export interface BrowserSessionStatus { status: "running" | "stopped" | "unavailable"; chromePath: string; profilePath: string; port: number; message: string; }
+
+export interface VideoCharacter {
+  id: string;
+  name: string;
+  description: string;
+  chapterNo: number;
+  importance: number;
+  consistencyKey: string;
+  locked: boolean;
+}
+export interface VideoScene {
+  id: string;
+  chapterNo: number;
+  title: string;
+  summary: string;
+  characters: string[];
+  shotCount: number;
+  status: "ready" | "draft";
+}
+export interface VideoWorkbenchStats {
+  characters: number;
+  scenes: number;
+  storyboards: number;
+  tasks: number;
+  completedChapters: number;
+  totalChapters: number;
+}
+export interface VideoWorkbench {
+  projectId: string;
+  title: string;
+  formatVersion: string;
+  aspectRatio: string;
+  characters: VideoCharacter[];
+  scenes: VideoScene[];
+  stats: VideoWorkbenchStats;
+  warnings: string[];
+  ready: boolean;
+}
+export interface ToonflowServiceStatus {
+  reachable: boolean;
+  baseUrl: string;
+  httpStatus: number | null;
+  version: string | null;
+  message: string;
+}
+export interface ToonflowSyncResult {
+  toonflowProjectId: number;
+  projectName: string;
+  chaptersSynced: number;
+  charactersSynced: number;
+  message: string;
+}
