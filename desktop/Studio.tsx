@@ -4,10 +4,11 @@ import type {
   BrowserSessionStatus, Chapter, ChapterRevision, ChapterAssistMessage, ChapterAssistResponse, CreateProjectInput, CreateScanJobInput, ModelConversation, ModelProfile,
   PremiseChatMessage, ProjectBundle, ProjectKind, SaveModelProfileInput, ScanBundle, ScanJob, SkillDefinition, SkillVersion,
   StoryProject, TrashItem, UpdateChapterInput, FreeContextType, FreeMessage, FreeMode, FreeSession, FreeSessionBundle,
+  ToonflowServiceStatus, ToonflowSyncResult, VideoWorkbench,
 } from "./types";
 
 type Workspace = "project" | "free" | "scan" | "skills" | "trash" | "models" | "conversations";
-type ProjectView = "overview" | "chapters" | "memory" | "review";
+type ProjectView = "overview" | "chapters" | "memory" | "review" | "video";
 
 const stageNames: Record<string, string> = {
   setup: "故事圣经", outline: "全书架构", drafting: "逐章写作", review: "全书终审",
@@ -33,6 +34,14 @@ const initialProfile: SaveModelProfileInput = { name: "新模型档案", baseUrl
 function wordLabel(value: number) { return value >= 10000 ? `${(value / 10000).toFixed(value % 10000 ? 1 : 0)} 万` : String(value); }
 function dateLabel(value: string | null) { return value ? new Date(value).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—"; }
 function errorText(error: unknown) { return error instanceof Error ? error.message : String(error || "操作失败"); }
+function isLoopbackUrl(value: string) {
+  try {
+    const url = new URL(value);
+    return ["http:", "https:"].includes(url.protocol) && ["localhost", "127.0.0.1", "::1", "[::1]"].includes(url.hostname);
+  } catch {
+    return false;
+  }
+}
 
 export function Studio() {
   const [workspace, setWorkspace] = useState<Workspace>("project");
@@ -81,6 +90,14 @@ export function Studio() {
   const [freeBusy, setFreeBusy] = useState(false);
   const [freeConvertBusy, setFreeConvertBusy] = useState(false);
   const [freeDraftTitle, setFreeDraftTitle] = useState("未命名自由创作");
+  const [videoWorkbench, setVideoWorkbench] = useState<VideoWorkbench | null>(null);
+  const [videoBusy, setVideoBusy] = useState(false);
+  const [toonflowBaseUrl, setToonflowBaseUrl] = useState("http://127.0.0.1:10588");
+  const [toonflowStatus, setToonflowStatus] = useState<ToonflowServiceStatus | null>(null);
+  const [toonflowUsername, setToonflowUsername] = useState("");
+  const [toonflowPassword, setToonflowPassword] = useState("");
+  const [toonflowSyncBusy, setToonflowSyncBusy] = useState(false);
+  const [toonflowSyncResult, setToonflowSyncResult] = useState<ToonflowSyncResult | null>(null);
 
   const notify = (value: string) => { setMessage(value); window.setTimeout(() => setMessage(""), 4000); };
   const fail = (reason: unknown) => setError(errorText(reason));
@@ -113,6 +130,7 @@ export function Studio() {
 
   const selectProject = async (projectId: string) => {
     setLoading(true); setError(""); setWorkspace("project"); setProjectView("overview");
+    setVideoWorkbench(null); setToonflowStatus(null); setToonflowSyncResult(null); setToonflowPassword("");
     try { setBundle(await api.getProject(projectId)); } catch (reason) { fail(reason); } finally { setLoading(false); }
   };
 
@@ -356,6 +374,47 @@ export function Studio() {
       notify(`已从自由会话创建${label}项目：${result.project.title}`);
     } catch (reason) { fail(reason); } finally { setFreeConvertBusy(false); }
   };
+  const loadVideoWorkbench = async (projectId: string) => {
+    setVideoBusy(true); setError("");
+    try { setVideoWorkbench(await api.videoWorkbench(projectId)); } catch (reason) { fail(reason); }
+    finally { setVideoBusy(false); }
+  };
+  const openProjectView = async (view: ProjectView) => {
+    setProjectView(view);
+    if (view === "video" && bundle && videoWorkbench?.projectId !== bundle.project.id) {
+      await loadVideoWorkbench(bundle.project.id);
+    }
+  };
+  const exportToonflowPackage = async () => {
+    if (!bundle || videoBusy) return;
+    setVideoBusy(true); setError("");
+    try {
+      const path = await api.exportToonflowPackage(bundle.project.id);
+      if (path) notify(`Toonflow 交接包已导出到 ${path}`);
+    } catch (reason) { fail(reason); } finally { setVideoBusy(false); }
+  };
+  const checkToonflowService = async () => {
+    const baseUrl = toonflowBaseUrl.trim();
+    if (!isLoopbackUrl(baseUrl)) { setError("Toonflow 服务地址必须是 localhost、127.0.0.1 或 ::1"); return; }
+    setVideoBusy(true); setError(""); setToonflowStatus(null);
+    try { setToonflowStatus(await api.checkToonflowService(baseUrl)); }
+    catch (reason) { fail(reason); } finally { setVideoBusy(false); }
+  };
+  const syncToToonflow = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!bundle || toonflowSyncBusy) return;
+    const baseUrl = toonflowBaseUrl.trim();
+    if (!isLoopbackUrl(baseUrl)) { setError("Toonflow 服务地址必须是本机环回地址"); return; }
+    setToonflowSyncBusy(true); setError(""); setToonflowSyncResult(null);
+    try {
+      const result = await api.syncProjectToToonflow(bundle.project.id, baseUrl, toonflowUsername.trim(), toonflowPassword);
+      setToonflowSyncResult(result);
+      notify(result.message);
+    } catch (reason) { fail(reason); } finally {
+      setToonflowPassword("");
+      setToonflowSyncBusy(false);
+    }
+  };
   const openWorkspace = async (next: Workspace) => {
     setWorkspace(next); setError("");
     try {
@@ -479,18 +538,46 @@ export function Studio() {
       {session && <aside className="free-context-panel"><div className="free-panel-head"><b>创作控制</b><span>实时保存</span></div><label>创作模式<select value={session.mode} onChange={(event) => void updateFree({ mode: event.target.value as FreeMode })}><option value="inspiration">灵感陪练</option><option value="editor">编辑诊断</option><option value="structure">结构推演</option></select></label><label>模型档案<select value={session.modelProfileId || ""} onChange={(event) => void updateFree({ modelProfileId: event.target.value || null })}><option value="">默认模型</option>{profiles.map((profile) => <option value={profile.id} key={profile.id}>{profile.name}{profile.isDefault ? "（默认）" : ""}</option>)}</select></label><label>上下文<select value={session.contextType} onChange={(event) => void updateFree({ contextType: event.target.value as FreeContextType })}><option value="none">不绑定项目</option><option value="project">当前项目资料</option><option value="story_bible">故事圣经</option><option value="master_outline">全书大纲</option><option value="latest_chapter">最近章节</option><option value="custom">自定义资料</option></select></label>{session.contextType !== "none" && <label>绑定项目<select value={session.projectId || ""} onChange={(event) => void updateFree({ projectId: event.target.value || null })}><option value="">请选择项目</option>{projects.map((project) => <option value={project.id} key={project.id}>{project.title}</option>)}</select></label>}{session.contextType === "custom" && <label>自定义资料<textarea rows={8} value={session.customContext} onChange={(event) => setFreeBundle((current) => current ? { ...current, session: { ...current.session, customContext: event.target.value } } : current)} onBlur={() => void updateFree({ customContext: session.customContext })} placeholder="粘贴人物卡、设定或参考资料" /></label>}<label className="check"><input type="checkbox" checked={session.pinned} onChange={(event) => void updateFree({ pinned: event.target.checked })}/>置顶会话</label><div className="free-context-note">提示：上下文只会作为本次会话的创作参考，不会自动覆盖项目原文。AI 回复可以手动保存为核心文档。</div></aside>}</div></>;
   }
 
+  function renderVideoWorkbench(project: StoryProject, unit: string) {
+    const localAddressValid = isLoopbackUrl(toonflowBaseUrl.trim());
+    return <section className="video-workbench">
+      <div className="video-workbench-head">
+        <div><span className="eyebrow">NOVEL TO VIDEO</span><h2>视频工坊</h2><p>从结构化人物记忆和已完成章节生成稳定的人物卡、场景与分镜交接数据。</p></div>
+        <div><span className={`status-pill ${videoWorkbench?.ready ? "complete" : ""}`}>{videoWorkbench?.ready ? "可交接" : "准备中"}</span><button className="ghost" disabled={videoBusy} onClick={() => void loadVideoWorkbench(project.id)}>刷新</button><button className="primary" disabled={videoBusy || !videoWorkbench} onClick={() => void exportToonflowPackage()}>{videoBusy ? "处理中…" : "导出交接包"}</button></div>
+      </div>
+      <div className="video-license-note"><b>独立本机连接器</b><span>青龙不会捆绑 Toonflow 源码、模型或素材。连接前请自行安装 Toonflow，并确认你的使用场景已取得相应授权。</span></div>
+      {videoBusy && !videoWorkbench ? <div className="muted-card">正在整理人物一致性卡、场景和分镜数据…</div> : videoWorkbench && <>
+        <section className="stats-row video-stats"><article><span>一致性人物卡</span><strong>{videoWorkbench.stats.characters}</strong></article><article><span>场景</span><strong>{videoWorkbench.stats.scenes}</strong></article><article><span>分镜</span><strong>{videoWorkbench.stats.storyboards}</strong></article><article><span>待处理任务</span><strong>{videoWorkbench.stats.tasks}</strong></article></section>
+        <div className="video-meta-strip"><span>格式 <b>{videoWorkbench.formatVersion}</b></span><span>画幅 <b>{videoWorkbench.aspectRatio}</b></span><span>章节 <b>{videoWorkbench.stats.completedChapters} / {videoWorkbench.stats.totalChapters}</b></span></div>
+        {videoWorkbench.warnings.length > 0 && <div className="video-warnings"><b>导出前建议处理</b><ul>{videoWorkbench.warnings.map((warning, index) => <li key={`${warning}-${index}`}>{warning}</li>)}</ul></div>}
+        <div className="video-data-grid">
+          <section className="video-data-panel"><div className="section-title"><div><span className="eyebrow">CHARACTER CONSISTENCY</span><h3>人物一致性卡</h3></div><p>稳定锚点会随分镜导出，供后续图像与视频生成复用。</p></div><div className="video-character-list">{videoWorkbench.characters.map((character) => <article key={character.id}><header><b>{character.name}</b><span className={character.locked ? "locked" : ""}>{character.locked ? "已锁定" : "待完善"}</span></header><p>{character.description || "尚未提取到明确人物描述"}</p><footer><code>{character.consistencyKey}</code><small>{character.chapterNo > 0 ? `第 ${character.chapterNo} ${unit}` : "全局设定"} · 权重 {character.importance}</small></footer></article>)}{!videoWorkbench.characters.length && <div className="muted-card">故事记忆中还没有人物资料。先完成章节并重新分析，可提升长篇人物一致性。</div>}</div></section>
+          <section className="video-data-panel"><div className="section-title"><div><span className="eyebrow">SCENE HANDOFF</span><h3>场景与分镜</h3></div><p>每个场景保留章节来源与登场人物。</p></div><div className="video-scene-list">{videoWorkbench.scenes.map((scene) => <article key={scene.id}><span className={`status-pill ${scene.status === "ready" ? "complete" : ""}`}>{scene.status === "ready" ? "可生成" : "草稿"}</span><div><h4>第 {scene.chapterNo} {unit} · {scene.title}</h4><p>{scene.summary}</p><small>{scene.characters.length ? `人物：${scene.characters.join("、")}` : "未关联人物"} · {scene.shotCount} 个分镜</small></div></article>)}{!videoWorkbench.scenes.length && <div className="muted-card">完成正文后会按章节生成场景交接数据。</div>}</div></section>
+        </div>
+      </>}
+      <form className="toonflow-connect" autoComplete="off" onSubmit={syncToToonflow}>
+        <div className="section-title"><div><span className="eyebrow">LOCAL TOONFLOW CONNECTOR</span><h3>同步到本地 Toonflow</h3></div><p>只允许连接本机环回地址；账号与密码仅用于本次请求，不会保存。</p></div>
+        <div className="toonflow-fields"><label className="wide">本地服务地址<input value={toonflowBaseUrl} onChange={(event) => { setToonflowBaseUrl(event.target.value); setToonflowStatus(null); }} placeholder="http://127.0.0.1:10588" spellCheck={false}/></label><label>用户名<input value={toonflowUsername} onChange={(event) => setToonflowUsername(event.target.value)} autoComplete="off"/></label><label>密码<input type="password" value={toonflowPassword} onChange={(event) => setToonflowPassword(event.target.value)} autoComplete="off"/></label></div>
+        {!localAddressValid && <p className="toonflow-address-error">仅支持 localhost、127.0.0.1 或 ::1 地址。</p>}
+        {toonflowStatus && <div className={`toonflow-service-result ${toonflowStatus.reachable ? "reachable" : ""}`}><i></i><span><b>{toonflowStatus.reachable ? "本地服务可访问" : "本地服务不可用"}</b><small>{toonflowStatus.message}{toonflowStatus.version ? ` · v${toonflowStatus.version}` : ""}{toonflowStatus.httpStatus ? ` · HTTP ${toonflowStatus.httpStatus}` : ""}</small></span></div>}
+        {toonflowSyncResult && <div className="toonflow-sync-result"><b>同步完成：{toonflowSyncResult.projectName}</b><span>Toonflow 项目 #{toonflowSyncResult.toonflowProjectId} · {toonflowSyncResult.chaptersSynced} 个章节 · {toonflowSyncResult.charactersSynced} 个人物卡</span></div>}
+        <footer><button type="button" className="ghost" disabled={videoBusy || !localAddressValid} onClick={() => void checkToonflowService()}>{videoBusy ? "检测中…" : "检测连接"}</button><button className="primary accent" disabled={toonflowSyncBusy || !localAddressValid || !toonflowUsername.trim() || !toonflowPassword || !videoWorkbench?.ready}>{toonflowSyncBusy ? "同步中…" : "同步项目"}</button></footer>
+      </form>
+    </section>;
+  }
+
   function renderProject() {
     if (!bundle) return <div className="empty-state"><h2>建立你的第一部小说</h2><p>选择左侧“新建长篇”或“新建短篇”开始。</p></div>;
     const project = bundle.project; const unit = project.kind === "short" ? "节" : "章";
     return <><header className="topbar"><div><span className="eyebrow">{project.kind === "short" ? "SHORT STORY" : "LONG STORY"} · {project.platform}</span><h1>{project.title}</h1><p>{project.genre} · {stageNames[project.stage]} · {bundle.engine.provider}</p></div><div className="top-actions"><button className="ghost" onClick={() => void api.exportNovel(project.id).then((path) => path && notify(`已导出到 ${path}`)).catch(fail)}>导出正文</button><button className="danger-ghost" onClick={() => void removeEntity("project", project.id, project.title)}>删除项目</button><button className="primary" disabled={busy || project.stage === "finished"} onClick={() => autoRun ? setAutoRun(false) : setAutoRun(true)}>{autoRun ? "停止连续生成" : "连续生成"}</button><button className="primary accent" disabled={busy || project.stage === "finished"} onClick={() => void generate()}>{busy ? "生成中…" : "生成下一步"}</button></div></header>
-      <div className="subnav">{(["overview", "chapters", "memory", "review"] as ProjectView[]).map((id) => <button key={id} className={projectView === id ? "active" : ""} onClick={() => setProjectView(id)}>{id === "overview" ? "创作总览" : id === "chapters" ? `${unit}工坊` : id === "memory" ? "故事记忆" : "质量审稿"}</button>)}</div>
+      <div className="subnav">{(["overview", "chapters", "memory", "review", "video"] as ProjectView[]).map((id) => <button key={id} className={projectView === id ? "active" : ""} onClick={() => void openProjectView(id)}>{id === "overview" ? "创作总览" : id === "chapters" ? `${unit}工坊` : id === "memory" ? "故事记忆" : id === "review" ? "质量审稿" : "视频工坊"}</button>)}</div>
       <div className="content-area">{projectView === "overview" ? <>
         <section className="hero-card"><div><span className="eyebrow">CURRENT MISSION</span><h2>{stageNames[project.stage]}</h2><p>{project.premise}</p><div className="progress"><i style={{ width: `${project.progress}%` }}></i></div><small>{project.progress}% · 已完成 {project.currentChapter}/{project.totalChapters} {unit}</small></div><div className="hero-stat"><strong>{wordLabel(completedWords)}</strong><span>已生成字数</span></div></section>
         <section className="stats-row"><article><span>目标篇幅</span><strong>{wordLabel(project.targetWords)}</strong></article><article><span>完成内容</span><strong>{project.currentChapter} / {project.totalChapters}</strong></article><article><span>结构化记忆</span><strong>{bundle.memory.length}</strong></article><article><span>待重分析</span><strong>{bundle.chapters.filter((item) => item.analysisStatus === "stale").length}</strong></article></section>
         {project.kind === "short" && bundle.shortSpec && <section className="concept-strip"><div><span>目标情绪</span><b>{bundle.shortSpec.targetEmotion}</b></div><div><span>叙事视角</span><b>{bundle.shortSpec.pointOfView}</b></div><div><span>核心反转</span><b>{bundle.shortSpec.coreReversal || "等待生成"}</b></div></section>}
         <section className="section-block"><div className="section-title"><div><span className="eyebrow">CORE DOCUMENTS</span><h2>核心文档</h2></div></div><div className="card-grid">{bundle.artifacts.map((artifact) => <article className="document-card" key={artifact.id}><div><span>V{artifact.version}</span><button onClick={() => void removeEntity("artifact", artifact.id, artifact.title)}>删除</button></div><h3>{artifact.title}</h3><p>{artifact.content.replace(/[#*]/g, "").slice(0, 130)}…</p><button className="text-button" onClick={() => setActiveArtifact(artifact)}>打开文档 →</button></article>)}{!bundle.artifacts.length && <div className="muted-card">点击“生成下一步”创建首份核心文档。</div>}</div></section>
         <section className="section-block"><div className="section-title"><div><span className="eyebrow">RECENT RUNS</span><h2>生成记录</h2></div></div><div className="run-list">{bundle.runs.slice(0, 6).map((run) => <div key={run.id}><i className={run.status}></i><span><b>{stageNames[run.stage] || run.stage}</b><small>{run.message}</small></span><time>{dateLabel(run.createdAt)}</time><button onClick={() => void removeEntity("run", run.id, run.message)}>删除</button></div>)}</div></section>
-           </> : projectView === "chapters" ? <section className="section-block"><div className="section-title"><div><span className="eyebrow">VERSIONED MANUSCRIPT</span><h2>{unit}节工坊</h2></div><p>可编辑正文与细纲；保存后不会自动覆盖记忆，需要手动重新分析。</p></div><div className="chapter-list">{bundle.chapters.map((chapter) => <article key={chapter.id} className={chapter.analysisStatus === "stale" ? "stale" : ""}><div className="chapter-number">{String(chapter.chapterNo).padStart(2, "0")}</div><div className="chapter-copy"><h3>{chapter.title || `未命名第${chapter.chapterNo}${unit}`}</h3><p>{chapter.outline}</p><small>{chapter.status === "complete" ? `${chapter.wordCount} 字 · 审稿 ${chapter.reviewScore}` : "等待生成"}{chapter.analysisStatus === "stale" && " · 摘要/记忆待重分析"}</small></div><div className="chapter-actions"><button onClick={() => void openChapter(chapter)}>编辑</button>{chapter.analysisStatus === "stale" && <button onClick={() => void reanalyze(chapter.id)}>重分析</button>}<button type="button" className="deslop-button" disabled={!chapter.content.trim() || deslopBusyChapterId !== null} title={chapter.content.trim() ? "调用当前激活的去 AI Skill，生成一个新版本" : "章节暂无正文"} onClick={() => void deslopChapter(chapter)}>{deslopBusyChapterId === chapter.id ? "处理中…" : "去 AI"}</button><button className="danger-link" onClick={() => void removeEntity("chapter", chapter.id, chapter.title)}>删除</button></div></article>)}</div></section> : projectView === "memory" ? <section className="section-block"><div className="section-title"><div><span className="eyebrow">STRUCTURED MEMORY</span><h2>故事记忆</h2></div></div><div className="memory-grid">{bundle.memory.map((item) => <article key={item.id}><div><span>{item.type}</span><em>{item.importance}</em></div><h3>{item.title}</h3><p>{item.content}</p><footer>第 {item.chapterNo} {unit}<button onClick={() => void removeEntity("memory", item.id, item.title)}>删除</button></footer></article>)}{!bundle.memory.length && <div className="muted-card">章节完成后会自动提取人物、伏笔、时间线与世界规则。</div>}</div></section> : <section className="section-block"><div className="section-title"><div><span className="eyebrow">QUALITY REVIEW</span><h2>质量审稿</h2></div></div><div className="issue-list">{bundle.issues.map((issue) => <article key={issue.id}><span className={`severity ${issue.severity}`}>{issue.severity}</span><div><h3>第 {issue.chapterNo} {unit} · {issue.category}</h3><p>{issue.message}</p></div><em>{issue.status}</em><button onClick={() => void removeEntity("issue", issue.id, issue.message)}>删除</button></article>)}</div></section>}</div>
+           </> : projectView === "chapters" ? <section className="section-block"><div className="section-title"><div><span className="eyebrow">VERSIONED MANUSCRIPT</span><h2>{unit}节工坊</h2></div><p>可编辑正文与细纲；保存后不会自动覆盖记忆，需要手动重新分析。</p></div><div className="chapter-list">{bundle.chapters.map((chapter) => <article key={chapter.id} className={chapter.analysisStatus === "stale" ? "stale" : ""}><div className="chapter-number">{String(chapter.chapterNo).padStart(2, "0")}</div><div className="chapter-copy"><h3>{chapter.title || `未命名第${chapter.chapterNo}${unit}`}</h3><p>{chapter.outline}</p><small>{chapter.status === "complete" ? `${chapter.wordCount} 字 · 审稿 ${chapter.reviewScore}` : "等待生成"}{chapter.analysisStatus === "stale" && " · 摘要/记忆待重分析"}</small></div><div className="chapter-actions"><button onClick={() => void openChapter(chapter)}>编辑</button>{chapter.analysisStatus === "stale" && <button onClick={() => void reanalyze(chapter.id)}>重分析</button>}<button type="button" className="deslop-button" disabled={!chapter.content.trim() || deslopBusyChapterId !== null} title={chapter.content.trim() ? "调用当前激活的去 AI Skill，生成一个新版本" : "章节暂无正文"} onClick={() => void deslopChapter(chapter)}>{deslopBusyChapterId === chapter.id ? "处理中…" : "去 AI"}</button><button className="danger-link" onClick={() => void removeEntity("chapter", chapter.id, chapter.title)}>删除</button></div></article>)}</div></section> : projectView === "memory" ? <section className="section-block"><div className="section-title"><div><span className="eyebrow">STRUCTURED MEMORY</span><h2>故事记忆</h2></div></div><div className="memory-grid">{bundle.memory.map((item) => <article key={item.id}><div><span>{item.type}</span><em>{item.importance}</em></div><h3>{item.title}</h3><p>{item.content}</p><footer>第 {item.chapterNo} {unit}<button onClick={() => void removeEntity("memory", item.id, item.title)}>删除</button></footer></article>)}{!bundle.memory.length && <div className="muted-card">章节完成后会自动提取人物、伏笔、时间线与世界规则。</div>}</div></section> : projectView === "review" ? <section className="section-block"><div className="section-title"><div><span className="eyebrow">QUALITY REVIEW</span><h2>质量审稿</h2></div></div><div className="issue-list">{bundle.issues.map((issue) => <article key={issue.id}><span className={`severity ${issue.severity}`}>{issue.severity}</span><div><h3>第 {issue.chapterNo} {unit} · {issue.category}</h3><p>{issue.message}</p></div><em>{issue.status}</em><button onClick={() => void removeEntity("issue", issue.id, issue.message)}>删除</button></article>)}</div></section> : renderVideoWorkbench(project, unit)}</div>
     </>;
   }
 
