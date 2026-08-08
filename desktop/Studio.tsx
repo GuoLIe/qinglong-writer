@@ -3,7 +3,7 @@ import { api } from "./bridge";
 import type {
   BrowserSessionStatus, Chapter, ChapterRevision, ChapterAssistMessage, ChapterAssistResponse, CreateProjectInput, CreateScanJobInput, ModelConversation, ModelProfile,
   PremiseChatMessage, ProjectBundle, ProjectKind, SaveModelProfileInput, ScanBundle, ScanJob, SkillDefinition, SkillVersion,
-  StoryProject, TrashItem, UpdateChapterInput, FreeContextType, FreeMessage, FreeMode, FreeSession, FreeSessionBundle,
+  StoryProject, TrashItem, UpdateChapterInput, FreeContextType, FreeMessage, FreeMode, FreeSession, FreeSessionBundle, WebLoginStatus,
 } from "./types";
 
 type Workspace = "project" | "free" | "scan" | "skills" | "trash" | "models" | "conversations";
@@ -73,6 +73,8 @@ export function Studio() {
   const [editingVersion, setEditingVersion] = useState<SkillVersion | null>(null);
   const [profiles, setProfiles] = useState<ModelProfile[]>([]);
   const [profileForm, setProfileForm] = useState<SaveModelProfileInput>(initialProfile);
+  const [webTokenStatus, setWebTokenStatus] = useState<WebLoginStatus | null>(null);
+  const [webTokenBusy, setWebTokenBusy] = useState(false);
   const [trash, setTrash] = useState<TrashItem[]>([]);
   const [conversations, setConversations] = useState<ModelConversation[]>([]);
   const [freeSessions, setFreeSessions] = useState<FreeSession[]>([]);
@@ -97,6 +99,14 @@ export function Studio() {
     void loadProjects().catch(fail).finally(() => setLoading(false));
     return () => { if (autoTimer.current) clearTimeout(autoTimer.current); };
   }, []);
+
+  useEffect(() => {
+    if (!webTokenStatus || webTokenStatus.status !== "awaiting_login") return;
+    const timer = window.setInterval(() => {
+      void api.webLoginStatus().then(setWebTokenStatus).catch(fail);
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [webTokenStatus?.profileId, webTokenStatus?.status]);
 
   useEffect(() => {
     const handleOfficialLink = (event: MouseEvent) => {
@@ -415,7 +425,76 @@ export function Studio() {
   };
 
   const saveProfile = async (event: FormEvent) => {
-    event.preventDefault(); setBusy(true); try { await api.saveModelProfile(profileForm); setProfiles(await api.modelProfiles()); setProfileForm(initialProfile); notify(["deepseek_web", "zhipu_web"].includes(profileForm.adapterMode) ? `${profileForm.adapterMode === "zhipu_web" ? "智谱清言" : "DeepSeek"} 网页反代档案已保存，Bearer 令牌已写入 Windows 凭据库` : "模型档案和调用间隔已保存，访问令牌已写入 Windows 凭据库"); } catch (reason) { fail(reason); } finally { setBusy(false); }
+    event.preventDefault(); setBusy(true);
+    const previousProfile = profileForm.id ? profiles.find((profile) => profile.id === profileForm.id) : undefined;
+    const suppliedApiKey = Boolean(profileForm.apiKey?.trim());
+    const adapterChanged = Boolean(previousProfile && previousProfile.adapterMode !== profileForm.adapterMode);
+    try {
+      const saved = await api.saveModelProfile(profileForm);
+      setProfiles(await api.modelProfiles()); setProfileForm(initialProfile);
+      if (adapterChanged && !suppliedApiKey) notify("模型档案已保存；连接方式已切换，旧服务凭据已安全清除。");
+      else if (suppliedApiKey) notify("模型档案已保存，访问令牌已写入 Windows 凭据库。");
+      else if (profileForm.isDefault && !saved.isDefault) notify("模型档案已保存；绑定有效凭据前不会设为默认模型。");
+      else if (saved.hasApiKey) notify("模型档案已保存；当前连接方式的原有访问令牌保持不变。");
+      else notify("模型档案已保存，尚未绑定访问令牌。");
+    } catch (reason) { fail(reason); } finally { setBusy(false); }
+  };
+
+  const beginWebTokenLogin = async () => {
+    if (profileForm.adapterMode === "openai") return;
+    setWebTokenBusy(true); setError("");
+    try {
+      const requestedDefault = profileForm.isDefault;
+      const existingProfile = profileForm.id ? profiles.find((profile) => profile.id === profileForm.id) : undefined;
+      const preserveExistingDefault = Boolean(
+        requestedDefault && existingProfile?.isDefault && existingProfile.hasApiKey
+          && existingProfile.adapterMode === profileForm.adapterMode,
+      );
+      const saved = await api.saveModelProfile({ ...profileForm, apiKey: "", isDefault: preserveExistingDefault });
+      setProfiles(await api.modelProfiles());
+      setProfileForm({ id: saved.id, name: saved.name, baseUrl: saved.baseUrl, model: saved.model, providerName: saved.providerName, adapterMode: saved.adapterMode, apiKey: "", isDefault: requestedDefault, requestIntervalMs: saved.requestIntervalMs });
+      setWebTokenStatus(await api.startWebLogin(saved.id));
+      notify("已打开隔离浏览器，请在其中自行登录并发送一条测试消息。");
+    } catch (reason) { fail(reason); } finally { setWebTokenBusy(false); }
+  };
+
+  const refreshWebTokenLogin = async () => {
+    if (!webTokenStatus) return;
+    setWebTokenBusy(true);
+    try { setWebTokenStatus(await api.webLoginStatus()); } catch (reason) { fail(reason); } finally { setWebTokenBusy(false); }
+  };
+
+  const cancelWebTokenLogin = async () => {
+    if (!webTokenStatus) return;
+    setWebTokenBusy(true);
+    try { setWebTokenStatus(await api.cancelWebLogin()); notify("已取消本次网页登录绑定，未保存任何令牌。"); } catch (reason) { fail(reason); } finally { setWebTokenBusy(false); }
+  };
+
+  const confirmWebTokenLogin = async () => {
+    if (!webTokenStatus?.tokenReady) return;
+    setWebTokenBusy(true); setError("");
+    try {
+      const profileId = webTokenStatus.profileId;
+      const activateRequestedDefault = profileForm.id === profileId && profileForm.isDefault;
+      await api.confirmWebLoginToken(profileId);
+      setWebTokenStatus(null);
+      if (activateRequestedDefault) {
+        try {
+          await api.saveModelProfile({ ...profileForm, id: profileId, apiKey: "", isDefault: true });
+        } catch (reason) {
+          void api.modelProfiles().then(setProfiles).catch(() => undefined);
+          setError(`令牌已安全保存，但设置默认模型失败：${errorText(reason)}`);
+          return;
+        }
+      }
+      const refreshedProfiles = await api.modelProfiles();
+      setProfiles(refreshedProfiles);
+      const refreshedProfile = refreshedProfiles.find((profile) => profile.id === profileId);
+      if (refreshedProfile) {
+        setProfileForm((current) => current.id === profileId ? { ...current, isDefault: refreshedProfile.isDefault } : current);
+      }
+      notify(`已确认绑定并保存到 Windows 凭据库${activateRequestedDefault ? "，并设为默认模型" : ""}；令牌不会显示或写入本地 SQLite。`);
+    } catch (reason) { fail(reason); } finally { setWebTokenBusy(false); }
   };
 
   const completedWords = useMemo(() => bundle?.chapters.reduce((sum, item) => sum + item.wordCount, 0) || 0, [bundle]);
@@ -502,6 +581,23 @@ export function Studio() {
     return <><header className="topbar"><div><span className="eyebrow">SKILL REGISTRY</span><h1>Skill 管理</h1><p>13 个上游 Skill · 草稿/发布/激活 · 手动检查 GitHub 更新</p></div><div className="top-actions"><button className="ghost" onClick={() => void api.checkSkillUpdates().then((result) => { notify(result.message); return refreshSkills(); }).catch(fail)}>检查上游更新</button><button className="primary" disabled={!editingVersion} onClick={createSkillDraft}>基于当前版本新建草稿</button></div></header><div className="content-area skill-layout"><aside className="skill-catalog">{skills.map((skill) => <button className={selectedSkill?.id === skill.id ? "selected" : ""} key={skill.id} onClick={() => void selectSkill(skill)}><i className={skill.enabled ? "on" : "off"}></i><span><b>{skill.name}</b><small>{skill.slug} · {skill.category}</small></span>{skill.executable && <em>可执行</em>}</button>)}</aside><section className="skill-editor">{selectedSkill && editingVersion ? <><div className="skill-head"><div><span className="eyebrow">{selectedSkill.slug}</span><h2>{selectedSkill.name}</h2><p>{selectedSkill.description}</p></div><label className="switch"><input type="checkbox" checked={selectedSkill.enabled} onChange={(e) => void api.enableSkill(selectedSkill.id, e.target.checked).then(() => refreshSkills(selectedSkill.id)).catch(fail)}/><span></span>{selectedSkill.enabled ? "已启用" : "已停用"}</label></div><div className="version-strip">{skillVersions.map((version) => <button className={editingVersion.id === version.id ? "selected" : ""} key={version.id} onClick={() => setEditingVersion(version)}><b>{version.version}</b><small>{version.source} · {version.status}</small>{selectedSkill.activeVersionId === version.id && <em>活动</em>}</button>)}</div><div className="skill-meta"><label>绑定模型<select value={editingVersion.modelProfileId || ""} disabled={editingVersion.source === "builtin"} onChange={(e) => setEditingVersion({ ...editingVersion, modelProfileId: e.target.value || null })}><option value="">默认模型</option>{profiles.map((profile) => <option value={profile.id} key={profile.id}>{profile.name}</option>)}</select></label><label>变更说明<input value={editingVersion.changelog} disabled={editingVersion.source === "builtin" || editingVersion.status === "published"} onChange={(e) => setEditingVersion({ ...editingVersion, changelog: e.target.value })}/></label></div><label className="editor-label">Markdown 指令<textarea className="skill-markdown" value={editingVersion.markdown} readOnly={editingVersion.source === "builtin" || editingVersion.status === "published"} onChange={(e) => setEditingVersion({ ...editingVersion, markdown: e.target.value })}/></label><details><summary>高级参数（JSON）</summary><div className="form-grid"><label>参数 JSON<textarea rows={5} value={editingVersion.parametersJson} readOnly={editingVersion.source === "builtin" || editingVersion.status === "published"} onChange={(e) => setEditingVersion({ ...editingVersion, parametersJson: e.target.value })}/></label><label>参考资料 JSON<textarea rows={5} value={editingVersion.referencesJson} readOnly={editingVersion.source === "builtin" || editingVersion.status === "published"} onChange={(e) => setEditingVersion({ ...editingVersion, referencesJson: e.target.value })}/></label></div></details><footer className="editor-actions">{editingVersion.id && editingVersion.status === "published" && selectedSkill.activeVersionId !== editingVersion.id && <button onClick={() => void api.activateSkill(selectedSkill.id, editingVersion.id).then(() => refreshSkills(selectedSkill.id)).catch(fail)}>激活此版本</button>}{editingVersion.source !== "builtin" && editingVersion.id && selectedSkill.activeVersionId !== editingVersion.id && <button className="danger-ghost" onClick={() => void removeEntity("skill_version", editingVersion.id, `${selectedSkill.name} ${editingVersion.version}`)}>删除版本</button>}{editingVersion.status === "draft" && <><button className="primary" onClick={() => void saveSkill()}>保存草稿</button>{editingVersion.id && <button className="primary accent" onClick={() => void publishSkill()}>发布并激活</button>}</>}</footer></> : <div className="empty-state"><h2>选择一个 Skill</h2></div>}</section></div></>;
   }
 
+  function renderWebTokenLogin(adapterMode: Extract<SaveModelProfileInput["adapterMode"], "deepseek_web" | "zhipu_web">) {
+    const activeForProfile = webTokenStatus && webTokenStatus.profileId === profileForm.id && webTokenStatus.provider === adapterMode ? webTokenStatus : null;
+    const isReady = activeForProfile?.tokenReady === true;
+    const isInProgress = activeForProfile?.status === "awaiting_login";
+    return <section className="web-token-login">
+      <div className="web-token-login-head"><div><b>安全网页登录绑定</b><small>在隔离 Chrome 中完成登录后，应用只暂存来自该服务站点认证请求的令牌。</small></div><span className={`status-pill ${isReady ? "complete" : isInProgress ? "running" : activeForProfile?.status || ""}`}>{isReady ? "可确认保存" : isInProgress ? "等待登录" : "未开始"}</span></div>
+      <p>请自行输入账号密码、完成 MFA 或验证码，并在登录后发送一条测试消息。应用不会代填密码、绕过验证码或读取你的日常浏览器数据。</p>
+      {adapterMode === "zhipu_web" && <small className="field-help">智谱网页签名参数会随本次网页登录从公开前端资源自动同步，并保存到 Windows 凭据库（7 天内供下次启动复用）；仅手工粘贴令牌时也请至少运行一次网页登录，否则入口 WAF 可能阻止资源发现。</small>}
+      {activeForProfile && <div className={activeForProfile.status === "error" ? "web-token-message error" : "web-token-message"}>{activeForProfile.message}{isReady && activeForProfile.tokenPreview && <><br />已检测到令牌：<code>{activeForProfile.tokenPreview}</code>（仅为掩码）</>}</div>}
+      <div className="web-token-actions">
+        {!isInProgress && !isReady && <button type="button" className="primary" disabled={webTokenBusy} onClick={() => void beginWebTokenLogin()}>打开隔离浏览器并登录</button>}
+        {isInProgress && <><button type="button" disabled={webTokenBusy} onClick={() => void refreshWebTokenLogin()}>检查登录状态</button><button type="button" className="ghost" disabled={webTokenBusy} onClick={() => void cancelWebTokenLogin()}>取消</button></>}
+        {isReady && <><button type="button" className="primary" disabled={webTokenBusy} onClick={() => void confirmWebTokenLogin()}>确认并安全保存到此档案</button><button type="button" className="ghost" disabled={webTokenBusy} onClick={() => void cancelWebTokenLogin()}>丢弃本次令牌</button></>}
+      </div>
+    </section>;
+  }
+
   function renderTokenGuide(adapterMode: SaveModelProfileInput["adapterMode"]) {
     const isDeepSeek = adapterMode === "deepseek_web";
     const officialUrl = isDeepSeek ? "https://chat.deepseek.com/" : "https://chatglm.cn/main/alltoolsdetail?lang=zh";
@@ -529,7 +625,7 @@ export function Studio() {
   function renderModels() {
     return <><header className="topbar"><div><span className="eyebrow">MODEL PROFILES</span><h1>模型档案</h1><p>普通档案调用 OpenAI 兼容接口；选择 DeepSeek 或智谱清言网页反代后只需填写 Bearer 令牌，连接参数会自动设置。</p></div></header><div className="content-area model-layout">
       <section className="profile-list">{profiles.map((profile) => { const isDeepSeekWeb = profile.adapterMode === "deepseek_web"; const isZhipuWeb = profile.adapterMode === "zhipu_web"; return <article key={profile.id}><div><span className={`status-dot ${profile.hasApiKey ? "connected" : ""}`}></span><div><h3>{profile.name} {profile.isDefault && <em>默认</em>}</h3><p>{profile.providerName} · {profile.model || "演示引擎"}</p><small>{isDeepSeekWeb ? "DeepSeek 网页反代 · Bearer 令牌" : isZhipuWeb ? "智谱清言网页反代 · Bearer 令牌" : profile.baseUrl}</small><small>调用间隔：{profile.requestIntervalMs ? `${profile.requestIntervalMs / 1000} 秒` : "不限制"}</small></div></div><div><button onClick={() => setProfileForm({ id: profile.id, name: profile.name, baseUrl: profile.baseUrl, model: profile.model, providerName: profile.providerName, adapterMode: profile.adapterMode || "openai", apiKey: "", isDefault: profile.isDefault, requestIntervalMs: profile.requestIntervalMs })}>编辑</button><button className="danger-link" onClick={() => void removeEntity("model_profile", profile.id, profile.name)}>删除</button></div></article>; })}</section>
-      <form className="profile-form" onSubmit={saveProfile}><span className="eyebrow">{profileForm.id ? "EDIT PROFILE" : "NEW PROFILE"}</span><h2>{profileForm.id ? "编辑模型档案" : "添加模型档案"}</h2><label>档案名称<input value={profileForm.name} onChange={(e) => setProfileForm({ ...profileForm, name: e.target.value })}/></label><label>连接方式<select value={profileForm.adapterMode} onChange={(e) => { const adapterMode = e.target.value as SaveModelProfileInput["adapterMode"]; const isDeepSeekWeb = adapterMode === "deepseek_web"; const isZhipuWeb = adapterMode === "zhipu_web"; setProfileForm({ ...profileForm, adapterMode, baseUrl: isDeepSeekWeb ? "https://chat.deepseek.com/api/v0" : isZhipuWeb ? "https://chatglm.cn/chatglm/backend-api" : profileForm.baseUrl, model: isDeepSeekWeb ? "deepseek-web" : isZhipuWeb ? "chatglm" : profileForm.model, providerName: isDeepSeekWeb ? "DeepSeek 网页反代" : isZhipuWeb ? "智谱清言网页反代" : profileForm.providerName }); }}><option value="openai">OpenAI 兼容接口</option><option value="deepseek_web">DeepSeek 网页反代（Bearer）</option><option value="zhipu_web">智谱清言网页反代（Bearer）</option></select></label>{profileForm.adapterMode === "deepseek_web" ? <div className="field-help proxy-warning">只需填写你本人 DeepSeek 网页账号的 Bearer 令牌。系统会调用 DeepSeek 网页协议并保留其会话额度；不会绕过验证码、风控或账户限制。<a className="official-link" href="https://chat.deepseek.com/" target="_blank" rel="noreferrer">DeepSeek 官网：https://chat.deepseek.com/ ↗</a></div> : profileForm.adapterMode === "zhipu_web" ? <div className="field-help proxy-warning">只需填写你本人智谱清言网页账号的 chatglm_refresh_token（Bearer 令牌）。系统会调用网页流式接口；网页协议可能变化，请仅用于你本人账号并遵守服务协议。<a className="official-link" href="https://chatglm.cn/main/alltoolsdetail?lang=zh" target="_blank" rel="noreferrer">智谱清言官网：https://chatglm.cn/main/alltoolsdetail?lang=zh ↗</a></div> : <><label>服务名称<input value={profileForm.providerName} onChange={(e) => setProfileForm({ ...profileForm, providerName: e.target.value })}/></label><label>Base URL<input value={profileForm.baseUrl} onChange={(e) => setProfileForm({ ...profileForm, baseUrl: e.target.value })}/><small className="field-help">例如 https://api.openai.com/v1；接口需要兼容 /chat/completions。</small></label><label>模型 ID<input value={profileForm.model} onChange={(e) => setProfileForm({ ...profileForm, model: e.target.value })} placeholder="例如 gpt-4o-mini"/></label></>}{["deepseek_web", "zhipu_web"].includes(profileForm.adapterMode) && renderTokenGuide(profileForm.adapterMode)}<label>Bearer 令牌<input type="password" value={profileForm.apiKey || ""} onChange={(e) => setProfileForm({ ...profileForm, apiKey: e.target.value })} placeholder={profileForm.id ? "留空则保留原值" : "仅存入 Windows 凭据库"}/></label><label>调用间隔（秒）<input type="number" min={0} max={300} step={0.5} value={profileForm.requestIntervalMs / 1000} onChange={(e) => setProfileForm({ ...profileForm, requestIntervalMs: Math.min(300000, Math.max(0, Math.round(Number(e.target.value || 0) * 1000))) })}/><small className="field-help">0 表示不限制；网页端额度和服务限制仍然有效。</small></label><label className="check"><input type="checkbox" checked={profileForm.isDefault} onChange={(e) => setProfileForm({ ...profileForm, isDefault: e.target.checked })}/>设为默认模型</label><div><button type="button" className="ghost" onClick={() => setProfileForm(initialProfile)}>清空</button><button className="primary" disabled={busy}>保存档案</button></div></form>
+      <form className="profile-form" onSubmit={saveProfile}><span className="eyebrow">{profileForm.id ? "EDIT PROFILE" : "NEW PROFILE"}</span><h2>{profileForm.id ? "编辑模型档案" : "添加模型档案"}</h2><label>档案名称<input value={profileForm.name} onChange={(e) => setProfileForm({ ...profileForm, name: e.target.value })}/></label><label>连接方式<select value={profileForm.adapterMode} onChange={(e) => { const adapterMode = e.target.value as SaveModelProfileInput["adapterMode"]; const isDeepSeekWeb = adapterMode === "deepseek_web"; const isZhipuWeb = adapterMode === "zhipu_web"; setProfileForm({ ...profileForm, adapterMode, apiKey: "", baseUrl: isDeepSeekWeb ? "https://chat.deepseek.com/api/v0" : isZhipuWeb ? "https://chatglm.cn/chatglm/backend-api" : profileForm.baseUrl, model: isDeepSeekWeb ? "deepseek-web" : isZhipuWeb ? "chatglm" : profileForm.model, providerName: isDeepSeekWeb ? "DeepSeek 网页反代" : isZhipuWeb ? "智谱清言网页反代" : profileForm.providerName }); }}><option value="openai">OpenAI 兼容接口</option><option value="deepseek_web">DeepSeek 网页反代（Bearer）</option><option value="zhipu_web">智谱清言网页反代（Bearer）</option></select></label>{profileForm.adapterMode === "deepseek_web" ? <div className="field-help proxy-warning">只需填写你本人 DeepSeek 网页账号的 Bearer 令牌。系统会调用 DeepSeek 网页协议并保留其会话额度；不会绕过验证码、风控或账户限制。<a className="official-link" href="https://chat.deepseek.com/" target="_blank" rel="noreferrer">DeepSeek 官网：https://chat.deepseek.com/ ↗</a></div> : profileForm.adapterMode === "zhipu_web" ? <div className="field-help proxy-warning">只需填写你本人智谱清言网页账号的 chatglm_refresh_token（Bearer 令牌）。系统会调用网页流式接口；网页协议可能变化，请仅用于你本人账号并遵守服务协议。<a className="official-link" href="https://chatglm.cn/main/alltoolsdetail?lang=zh" target="_blank" rel="noreferrer">智谱清言官网：https://chatglm.cn/main/alltoolsdetail?lang=zh ↗</a></div> : <><label>服务名称<input value={profileForm.providerName} onChange={(e) => setProfileForm({ ...profileForm, providerName: e.target.value })}/></label><label>Base URL<input value={profileForm.baseUrl} onChange={(e) => setProfileForm({ ...profileForm, baseUrl: e.target.value })}/><small className="field-help">例如 https://api.openai.com/v1；接口需要兼容 /chat/completions。</small></label><label>模型 ID<input value={profileForm.model} onChange={(e) => setProfileForm({ ...profileForm, model: e.target.value })} placeholder="例如 gpt-4o-mini"/></label></>}{profileForm.adapterMode !== "openai" && <>{renderWebTokenLogin(profileForm.adapterMode)}{renderTokenGuide(profileForm.adapterMode)}</>}<label>Bearer 令牌<input type="password" value={profileForm.apiKey || ""} onChange={(e) => setProfileForm({ ...profileForm, apiKey: e.target.value })} placeholder={profileForm.id ? "留空则保留原值" : "仅存入 Windows 凭据库"}/></label><label>调用间隔（秒）<input type="number" min={0} max={300} step={0.5} value={profileForm.requestIntervalMs / 1000} onChange={(e) => setProfileForm({ ...profileForm, requestIntervalMs: Math.min(300000, Math.max(0, Math.round(Number(e.target.value || 0) * 1000))) })}/><small className="field-help">0 表示不限制；网页端额度和服务限制仍然有效。</small></label><label className="check"><input type="checkbox" checked={profileForm.isDefault} onChange={(e) => setProfileForm({ ...profileForm, isDefault: e.target.checked })}/>设为默认模型</label><div><button type="button" className="ghost" onClick={() => setProfileForm(initialProfile)}>清空</button><button className="primary" disabled={busy}>保存档案</button></div></form>
     </div></>;
   }
 

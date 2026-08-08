@@ -1,6 +1,6 @@
 [package]
 name = "qinglong-story-studio"
-version = "0.2.0"
+version = "0.2.3"
 description = "青龙小说助手桌面端"
 authors = ["Qinglong Story Studio"]
 edition = "2021"
@@ -17,7 +17,7 @@ tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 base64 = "0.22"
 md5 = "0.7"
 uuid = { version = "1", features = ["v4"] }

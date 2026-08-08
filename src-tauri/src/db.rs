@@ -101,6 +101,7 @@ pub fn initialize(database_path: PathBuf, settings_path: PathBuf) -> Result<AppS
     seed_demo(&connection)?;
     seed_skill_catalog(&connection)?;
     migrate_default_model_profile(&connection, &settings_path)?;
+    repair_usable_default(&connection)?;
     read_settings(&settings_path)?;
     Ok(AppState {
         db: Mutex::new(connection),
@@ -819,9 +820,7 @@ pub fn permanent_delete_trash(connection: &mut Connection, trash_id: &str) -> Re
     transaction.execute("DELETE FROM trash_items WHERE entity_type=? AND entity_id=?", params![entity_type,entity_id]).map_err(|error| error.to_string())?;
     transaction.commit().map_err(|error| error.to_string())?;
     if entity_type == "model_profile" {
-        if let Ok(entry) = profile_credential_entry(&entity_id) {
-            let _ = entry.delete_credential();
-        }
+        let _ = clear_model_profile_credentials(&entity_id);
     }
     Ok(())
 }
@@ -836,8 +835,149 @@ fn profile_credential_entry(profile_id: &str) -> Result<Entry, String> {
     Entry::new(CREDENTIAL_SERVICE, &format!("model-profile:{}", profile_id)).map_err(|error| format!("无法访问系统凭据库：{}", error))
 }
 
+fn entry_has_password(entry: Entry, description: &str) -> Result<bool, String> {
+    match entry.get_password() {
+        Ok(value) => Ok(!normalize_bearer_token(&value).is_empty()),
+        Err(KeyringError::NoEntry) => Ok(false),
+        Err(error) => Err(format!("读取{}失败：{}", description, error)),
+    }
+}
+
+fn model_profile_has_key_checked(profile_id: &str) -> Result<bool, String> {
+    if entry_has_password(profile_credential_entry(profile_id)?, "模型凭据")? {
+        return Ok(true);
+    }
+    if profile_id == "model_default" {
+        return entry_has_password(credential_entry()?, "旧版默认模型凭据");
+    }
+    Ok(false)
+}
+
+fn delete_credential_if_present(entry: Entry, description: &str) -> Result<(), String> {
+    match entry.delete_credential() {
+        Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
+        Err(error) => Err(format!("清除{}失败：{}", description, error)),
+    }
+}
+
+fn clear_model_profile_credentials(profile_id: &str) -> Result<(), String> {
+    delete_credential_if_present(profile_credential_entry(profile_id)?, "旧模型凭据")?;
+    if profile_id == "model_default" {
+        delete_credential_if_present(credential_entry()?, "旧版默认模型凭据")?;
+    }
+    Ok(())
+}
+
+fn adapter_change_requires_credential_clear(
+    previous_adapter: Option<&str>,
+    next_adapter: &str,
+    reused_profile_id: bool,
+) -> bool {
+    previous_adapter.map_or(reused_profile_id, |previous| previous != next_adapter)
+}
+
+fn should_activate_default(requested: bool, credential_ready: bool) -> bool {
+    requested && credential_ready
+}
+
+fn apply_profile_default(connection: &Connection, profile_id: &str, activate: bool) -> Result<(), String> {
+    if activate {
+        connection.execute(
+            "UPDATE model_profiles SET is_default=CASE WHEN id=? THEN 1 ELSE 0 END WHERE is_default=1 OR id=?",
+            params![profile_id, profile_id],
+        ).map_err(|error| error.to_string())?;
+    } else {
+        connection.execute("UPDATE model_profiles SET is_default=0 WHERE id=?", [profile_id]).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// Store a captured web token only after the caller has obtained explicit user
+/// confirmation.  The adapter check prevents a token captured for one allowed
+/// website from being attached to an unrelated model profile.
+pub fn save_confirmed_web_login_token(connection: &Connection, profile_id: &str, adapter: &str, token: &str) -> Result<(), String> {
+    let configured_adapter: Option<String> = connection
+        .query_row("SELECT adapter_mode FROM model_profiles WHERE id=?", [profile_id], |row| row.get(0))
+        .optional()
+        .map_err(|error| error.to_string())?;
+    if configured_adapter.as_deref() != Some(adapter) {
+        return Err("模型档案不存在，或不是与当前网页登录匹配的反代类型".into());
+    }
+    let token = normalize_bearer_token(token);
+    if !(12..=8192).contains(&token.len())
+        || !token.is_ascii()
+        || token.chars().any(char::is_whitespace)
+    {
+        return Err("捕获到的令牌格式无效".into());
+    }
+    profile_credential_entry(profile_id)?
+        .set_password(&token)
+        .map_err(|error| format!("保存网页令牌失败：{error}"))?;
+    ensure_usable_default(connection, profile_id)?;
+    Ok(())
+}
+
 fn profile_has_key(profile_id: &str) -> bool {
-    profile_credential_entry(profile_id).and_then(|entry| entry.get_password().map_err(|error| error.to_string())).map(|value| !value.is_empty()).unwrap_or(false)
+    model_profile_has_key_checked(profile_id).unwrap_or(false)
+}
+
+fn repair_usable_default(connection: &Connection) -> Result<(), String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT id FROM model_profiles p
+             WHERE trim(model)<>'' AND NOT EXISTS (
+                 SELECT 1 FROM trash_items t
+                 WHERE t.entity_type='model_profile' AND t.entity_id=p.id
+             )
+             ORDER BY is_default DESC, created_at DESC",
+        )
+        .map_err(|error| error.to_string())?;
+    let ids = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    drop(statement);
+    for id in ids {
+        if profile_has_key(&id) {
+            ensure_usable_default(connection, &id)?;
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Keep the first usable profile selectable as the default.  Older installs
+/// can contain a placeholder `model_default` row marked as default even though
+/// it has no model or credential; without this repair the newly bound web
+/// profile is never selected by the engine.
+fn ensure_usable_default(connection: &Connection, preferred_id: &str) -> Result<(), String> {
+    let default_id: Option<String> = connection
+        .query_row(
+            "SELECT id FROM model_profiles WHERE is_default=1 AND trim(model)<>'' AND NOT EXISTS (SELECT 1 FROM trash_items t WHERE t.entity_type='model_profile' AND t.entity_id=model_profiles.id) ORDER BY created_at DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let has_usable_default = default_id
+        .as_deref()
+        .map(profile_has_key)
+        .unwrap_or(false);
+    if has_usable_default {
+        return Ok(());
+    }
+    let preferred_exists: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM model_profiles WHERE id=? AND trim(model)<>'' AND NOT EXISTS (SELECT 1 FROM trash_items t WHERE t.entity_type='model_profile' AND t.entity_id=model_profiles.id)",
+            [preferred_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if preferred_exists == 0 {
+        return Ok(());
+    }
+    apply_profile_default(connection, preferred_id, true)
 }
 
 pub fn list_model_profiles(connection: &Connection) -> Result<Vec<ModelProfile>, String> {
@@ -849,10 +989,7 @@ pub fn list_model_profiles(connection: &Connection) -> Result<Vec<ModelProfile>,
         row.get::<_, String>(9)?,
     ))).map_err(|error| error.to_string())?;
     rows.map(|row| row.map(|value| {
-        let has_api_key = profile_has_key(&value.0) || (value.0 == "model_default" && credential_entry()
-            .and_then(|entry| entry.get_password().map_err(|error| error.to_string()))
-            .map(|value| !value.is_empty())
-            .unwrap_or(false));
+        let has_api_key = profile_has_key(&value.0);
         ModelProfile {
             id: value.0.clone(), name: value.1, base_url: value.2, model: value.3,
             provider_name: value.4, adapter_mode: value.5, has_api_key,
@@ -1124,7 +1261,8 @@ pub fn free_session_export(connection: &Connection, session_id: &str) -> Result<
 
 pub fn save_model_profile(connection: &mut Connection, input: SaveModelProfileInput) -> Result<ModelProfile, String> {
     if input.name.trim().is_empty() { return Err("模型档案名称不能为空".into()); }
-    let id = input.id.unwrap_or_else(|| new_id("model"));
+    let reused_profile_id = input.id.is_some();
+    let id = input.id.clone().unwrap_or_else(|| new_id("model"));
     let adapter_mode = if input.adapter_mode.trim().eq_ignore_ascii_case("deepseek_web") {
         "deepseek_web"
     } else if input.adapter_mode.trim().eq_ignore_ascii_case("zhipu_web") {
@@ -1157,18 +1295,57 @@ pub fn save_model_profile(connection: &mut Connection, input: SaveModelProfileIn
     } else {
         input.provider_name.trim().to_string()
     };
+    let previous_adapter: Option<String> = connection
+        .query_row("SELECT adapter_mode FROM model_profiles WHERE id=?", [id.as_str()], |row| row.get(0))
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let clear_credentials = adapter_change_requires_credential_clear(
+        previous_adapter.as_deref(),
+        adapter_mode,
+        reused_profile_id,
+    );
+    let supplied_api_key = input
+        .api_key
+        .as_deref()
+        .map(normalize_bearer_token)
+        .filter(|value| !value.is_empty());
+    let credential_ready_before_write = if input.is_default && supplied_api_key.is_none() && !clear_credentials {
+        model_profile_has_key_checked(&id)?
+    } else {
+        false
+    };
+
+    // The Tauri command holds the database mutex for this whole function. Clear
+    // the old service secret before changing adapter_mode, and abort on any
+    // keyring error. A later SQLite failure can therefore only lose access; it
+    // can never expose the old token to the new adapter.
+    if clear_credentials {
+        clear_model_profile_credentials(&id)?;
+    }
+
     let timestamp = now();
     let transaction = connection.transaction().map_err(|error| error.to_string())?;
-    if input.is_default { transaction.execute("UPDATE model_profiles SET is_default=0", []).map_err(|error| error.to_string())?; }
     transaction.execute(
         "INSERT INTO model_profiles(id,name,base_url,model,provider_name,adapter_mode,is_default,request_interval_ms,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,base_url=excluded.base_url,model=excluded.model,provider_name=excluded.provider_name,adapter_mode=excluded.adapter_mode,is_default=excluded.is_default,request_interval_ms=excluded.request_interval_ms,updated_at=excluded.updated_at",
-        params![id,input.name.trim(),base_url,model,provider_name,adapter_mode,if input.is_default{1}else{0},input.request_interval_ms.clamp(0,300_000),timestamp,timestamp]
+        params![id,input.name.trim(),base_url,model,provider_name,adapter_mode,0,input.request_interval_ms.clamp(0,300_000),timestamp,timestamp]
     ).map_err(|error| error.to_string())?;
+    apply_profile_default(
+        &transaction,
+        &id,
+        should_activate_default(input.is_default, credential_ready_before_write),
+    )?;
     transaction.execute("DELETE FROM trash_items WHERE entity_type='model_profile' AND entity_id=?", [id.as_str()]).map_err(|error| error.to_string())?;
     transaction.commit().map_err(|error| error.to_string())?;
-    if let Some(api_key) = input.api_key.filter(|value| !value.trim().is_empty()) {
-        let api_key = normalize_bearer_token(&api_key);
-        profile_credential_entry(&id)?.set_password(api_key.trim()).map_err(|error| format!("保存 API Key 失败：{}",error))?;
+
+    if let Some(api_key) = supplied_api_key {
+        profile_credential_entry(&id)?.set_password(&api_key).map_err(|error| format!("保存 API Key 失败：{}",error))?;
+        if input.is_default {
+            apply_profile_default(connection, &id, true)?;
+        } else {
+            ensure_usable_default(connection, &id)?;
+        }
+    } else if clear_credentials {
+        repair_usable_default(connection)?;
     }
     list_model_profiles(connection)?.into_iter().find(|profile| profile.id == id).ok_or_else(|| "模型档案保存失败".to_string())
 }
@@ -1177,7 +1354,7 @@ pub fn settings_for_profile(connection: &Connection, profile_id: Option<&str>, s
     let profile = if let Some(id) = profile_id {
         connection.query_row("SELECT id,base_url,model,provider_name,adapter_mode,request_interval_ms FROM model_profiles WHERE id=?", [id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,String>(4)?,row.get::<_,i64>(5)?))).optional().map_err(|error| error.to_string())?
     } else {
-        connection.query_row("SELECT id,base_url,model,provider_name,adapter_mode,request_interval_ms FROM model_profiles ORDER BY is_default DESC,created_at LIMIT 1", [], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,String>(4)?,row.get::<_,i64>(5)?))).optional().map_err(|error| error.to_string())?
+        connection.query_row("SELECT id,base_url,model,provider_name,adapter_mode,request_interval_ms FROM model_profiles p WHERE trim(model)<>'' AND NOT EXISTS (SELECT 1 FROM trash_items t WHERE t.entity_type='model_profile' AND t.entity_id=p.id) ORDER BY is_default DESC,created_at DESC LIMIT 1", [], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,String>(4)?,row.get::<_,i64>(5)?))).optional().map_err(|error| error.to_string())?
     };
     let Some((id,base_url,model,provider_name,adapter_mode,request_interval_ms)) = profile else { return read_settings(settings_path); };
     let api_key = {
@@ -1359,4 +1536,75 @@ pub fn attach_scan_report(connection:&Connection,project_id:&str,report_id:&str)
     if exists==0{return Err("扫榜报告不存在".into());}
     connection.execute("INSERT OR IGNORE INTO project_research_links(project_id,report_id,created_at) VALUES(?,?,?)",params![project_id,report_id,now()]).map_err(|error|error.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod model_profile_security_tests {
+    use super::{
+        adapter_change_requires_credential_clear, apply_profile_default,
+        should_activate_default,
+    };
+    use rusqlite::Connection;
+
+    #[test]
+    fn adapter_changes_and_reused_ids_require_clearing_credentials() {
+        assert!(!adapter_change_requires_credential_clear(Some("openai"), "openai", true));
+        assert!(adapter_change_requires_credential_clear(Some("openai"), "deepseek_web", true));
+        assert!(adapter_change_requires_credential_clear(Some("deepseek_web"), "zhipu_web", true));
+        assert!(adapter_change_requires_credential_clear(None, "openai", true));
+        assert!(!adapter_change_requires_credential_clear(None, "openai", false));
+    }
+
+    #[test]
+    fn default_requires_a_confirmed_credential() {
+        assert!(!should_activate_default(true, false));
+        assert!(!should_activate_default(false, true));
+        assert!(should_activate_default(true, true));
+    }
+
+    #[test]
+    fn uncredentialed_profile_cannot_displace_existing_default() {
+        let connection = Connection::open_in_memory().expect("open in-memory database");
+        connection.execute_batch(
+            "CREATE TABLE model_profiles (id TEXT PRIMARY KEY, is_default INTEGER NOT NULL);
+             INSERT INTO model_profiles(id,is_default) VALUES ('usable',1),('pending',0);",
+        ).expect("create model profile fixture");
+
+        apply_profile_default(
+            &connection,
+            "pending",
+            should_activate_default(true, false),
+        ).expect("keep pending profile non-default");
+        let before_confirmation: (i64, i64) = connection.query_row(
+            "SELECT
+               MAX(CASE WHEN id='usable' THEN is_default END),
+               MAX(CASE WHEN id='pending' THEN is_default END)
+             FROM model_profiles",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).expect("read defaults before confirmation");
+        assert_eq!(before_confirmation, (1, 0));
+
+        apply_profile_default(
+            &connection,
+            "pending",
+            should_activate_default(true, true),
+        ).expect("activate confirmed profile");
+        let after_confirmation: (i64, i64) = connection.query_row(
+            "SELECT
+               MAX(CASE WHEN id='usable' THEN is_default END),
+               MAX(CASE WHEN id='pending' THEN is_default END)
+             FROM model_profiles",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).expect("read defaults after confirmation");
+        assert_eq!(after_confirmation, (0, 1));
+
+        let default_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM model_profiles WHERE is_default=1",
+            [],
+            |row| row.get(0),
+        ).expect("count defaults");
+        assert_eq!(default_count, 1);
+    }
 }

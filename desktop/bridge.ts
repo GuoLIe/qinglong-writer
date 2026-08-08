@@ -2,7 +2,7 @@ import type {
   BrowserSessionStatus, ChapterRevision, CreateProjectInput, CreateScanJobInput, EngineInfo, ModelConversation, ModelProfile,
   PremiseAssistInput, PremiseAssistResponse, ProjectBundle, SaveModelProfileInput, SaveSkillDraftInput, ScanBundle, ScanJob, SkillDefinition,
   DeslopChapterInput, SkillUpdateResult, SkillVersion, StoryProject, TrashItem, UpdateChapterInput, ChapterAssistInput, ChapterAssistResponse, FreeSession, FreeSessionBundle,
-  CreateFreeSessionInput, UpdateFreeSessionInput,
+  CreateFreeSessionInput, UpdateFreeSessionInput, WebLoginStatus,
 } from "./types";
 
 export interface DesktopModelSettings { baseUrl: string; model: string; providerName: string; adapterMode: "openai" | "deepseek_web" | "zhipu_web"; hasApiKey: boolean; apiKey?: string; requestIntervalMs: number; }
@@ -32,6 +32,10 @@ export const api = {
   emptyTrash: () => invoke<void>("empty_trash"),
   modelProfiles: () => invoke<ModelProfile[]>("list_model_profiles"),
   saveModelProfile: (input: SaveModelProfileInput) => invoke<ModelProfile>("save_model_profile", { input }),
+  startWebLogin: (profileId: string) => invoke<WebLoginStatus>("start_web_login", { profileId }),
+  webLoginStatus: () => invoke<WebLoginStatus>("get_web_login_status"),
+  confirmWebLoginToken: (profileId: string) => invoke<WebLoginStatus>("confirm_web_login_token", { profileId }),
+  cancelWebLogin: () => invoke<WebLoginStatus>("cancel_web_login"),
   conversations: () => invoke<ModelConversation[]>("list_model_conversations"),
   deleteConversation: (conversationId: string) => invoke<void>("delete_model_conversation", { conversationId }),
   clearConversations: () => invoke<void>("clear_model_conversations"),
