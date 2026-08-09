@@ -5,6 +5,7 @@ use crate::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -25,6 +26,9 @@ const TOKEN_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const CAPTURE_STATE_TTL: Duration = Duration::from_secs(30);
 const MAX_CAPTURE_REQUESTS: usize = 256;
 const MAX_REDIRECT_HOPS: usize = 16;
+const WEB_LOGIN_PROFILE_ROOT: &str = "web-login-profiles-v2";
+const LEGACY_WEB_LOGIN_PROFILE_ROOT: &str = "web-login-profiles";
+const WEB_LOGIN_ADAPTERS: [&str; 2] = ["deepseek_web", "zhipu_web"];
 
 #[derive(Clone, Copy)]
 struct ProviderLoginConfig {
@@ -490,24 +494,55 @@ async fn close_login_browser(mut browser: LoginBrowser) {
     let _ = std::fs::remove_file(&browser.active_port_file);
 }
 
+fn web_login_profile_path(app_data_dir: &Path, adapter: &str, profile_id: &str) -> PathBuf {
+    let profile_hash = format!("{:x}", Sha256::digest(profile_id.as_bytes()));
+    app_data_dir
+        .join(WEB_LOGIN_PROFILE_ROOT)
+        .join(adapter)
+        .join(profile_hash)
+}
+
+fn legacy_web_login_active_port_files(app_data_dir: &Path) -> [PathBuf; 2] {
+    WEB_LOGIN_ADAPTERS.map(|adapter| {
+        app_data_dir
+            .join(LEGACY_WEB_LOGIN_PROFILE_ROOT)
+            .join(adapter)
+            .join("DevToolsActivePort")
+    })
+}
+
 async fn close_stale_login_endpoint(active_port_file: &Path) -> Result<(), String> {
-    if let Some(endpoint) = read_devtools_endpoint(active_port_file) {
-        close_browser_endpoint(&endpoint).await;
-        for _ in 0..20 {
-            if !login_endpoint_is_open(&endpoint).await {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+    if !active_port_file.exists() {
+        return Ok(());
+    }
+    let endpoint = read_devtools_endpoint(active_port_file).ok_or_else(|| {
+        format!(
+            "登录浏览器调试端点文件无效，已拒绝复用其登录状态：{}",
+            active_port_file.display()
+        )
+    })?;
+    close_browser_endpoint(&endpoint).await;
+    for _ in 0..20 {
+        if !login_endpoint_is_open(&endpoint).await {
+            break;
         }
-        if login_endpoint_is_open(&endpoint).await {
-            return Err("无法关闭上一次遗留的登录浏览器调试端点".into());
-        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if login_endpoint_is_open(&endpoint).await {
+        return Err("无法关闭上一次遗留的登录浏览器调试端点".into());
     }
     match std::fs::remove_file(active_port_file) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("清理登录浏览器调试端点文件失败：{error}")),
     }
+}
+
+async fn close_legacy_web_login_endpoints(app_data_dir: &Path) -> Result<(), String> {
+    for active_port_file in legacy_web_login_active_port_files(app_data_dir) {
+        close_stale_login_endpoint(&active_port_file).await?;
+    }
+    Ok(())
 }
 
 fn web_login_generation_is(generation: u64, expected_status: &str) -> bool {
@@ -520,9 +555,10 @@ fn web_login_generation_is(generation: u64, expected_status: &str) -> bool {
 async fn launch_web_login_browser(
     app_data_dir: &Path,
     config: ProviderLoginConfig,
+    profile_id: &str,
     generation: u64,
 ) -> Result<(String, LoginBrowser), String> {
-    let profile = app_data_dir.join("web-login-profiles").join(config.adapter);
+    let profile = web_login_profile_path(app_data_dir, config.adapter, profile_id);
     std::fs::create_dir_all(&profile).map_err(|error| format!("创建隔离登录档案失败：{error}"))?;
     let active_port_file = profile.join("DevToolsActivePort");
     close_stale_login_endpoint(&active_port_file).await?;
@@ -937,6 +973,7 @@ pub async fn start_web_login(
     };
     let config = provider_login_config(&adapter)?;
     let _start_guard = lock_web_login_start().await;
+    close_legacy_web_login_endpoints(&state.app_data_dir).await?;
     let (generation, previous_browser) = {
         let mut runtime = web_login_runtime()
             .lock()
@@ -954,7 +991,7 @@ pub async fn start_web_login(
         close_login_browser(browser).await;
     }
     let (profile_path, browser) =
-        match launch_web_login_browser(&state.app_data_dir, config, generation).await {
+        match launch_web_login_browser(&state.app_data_dir, config, &profile_id, generation).await {
             Ok(value) => value,
             Err(error) => {
                 if web_login_generation_is(generation, "starting") {
@@ -1103,10 +1140,74 @@ pub async fn confirm_web_login_token(
 
 #[cfg(test)]
 mod web_login_tests {
-    use super::{allowed_capture_request, bearer_from_headers, CaptureTracker};
+    use super::{
+        allowed_capture_request, bearer_from_headers, close_legacy_web_login_endpoints,
+        legacy_web_login_active_port_files, web_login_profile_path, CaptureTracker,
+    };
     use serde_json::{json, Map, Value};
+    use std::{fs, path::Path};
+    use uuid::Uuid;
 
     const CAPTURE_URL: &str = "https://chat.deepseek.com/api/v0/chat/completion";
+
+    #[test]
+    fn login_profile_paths_are_isolated_by_profile_and_adapter() {
+        let app_data = Path::new("app-data");
+        let deepseek_a = web_login_profile_path(app_data, "deepseek_web", "profile-a");
+        let deepseek_b = web_login_profile_path(app_data, "deepseek_web", "profile-b");
+        let zhipu_a = web_login_profile_path(app_data, "zhipu_web", "profile-a");
+
+        assert_ne!(deepseek_a, deepseek_b);
+        assert_ne!(deepseek_a, zhipu_a);
+        assert_eq!(
+            deepseek_a,
+            web_login_profile_path(app_data, "deepseek_web", "profile-a")
+        );
+        assert!(deepseek_a.starts_with(app_data.join("web-login-profiles-v2")));
+        assert!(!deepseek_a.to_string_lossy().contains("profile-a"));
+        let profile_hash = deepseek_a
+            .file_name()
+            .and_then(|value| value.to_str())
+            .expect("profile hash");
+        assert_eq!(profile_hash.len(), 64);
+        assert!(profile_hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn legacy_cleanup_covers_both_web_adapters() {
+        let app_data = Path::new("app-data");
+        assert_eq!(
+            legacy_web_login_active_port_files(app_data),
+            [
+                app_data
+                    .join("web-login-profiles")
+                    .join("deepseek_web")
+                    .join("DevToolsActivePort"),
+                app_data
+                    .join("web-login-profiles")
+                    .join("zhipu_web")
+                    .join("DevToolsActivePort"),
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_legacy_endpoint_blocks_new_login_cleanup() {
+        let app_data = std::env::temp_dir().join(format!(
+            "qinglong-legacy-login-test-{}",
+            Uuid::new_v4().simple()
+        ));
+        let marker = app_data
+            .join("web-login-profiles")
+            .join("deepseek_web")
+            .join("DevToolsActivePort");
+        fs::create_dir_all(&marker).expect("create invalid legacy endpoint marker");
+
+        let result = tauri::async_runtime::block_on(close_legacy_web_login_endpoints(&app_data));
+        fs::remove_dir_all(&app_data).expect("clean test directory");
+
+        assert!(result.is_err());
+    }
 
     fn request_event(request_id: &str, method: &str, url: &str, redirect: bool) -> Value {
         let mut event = json!({
