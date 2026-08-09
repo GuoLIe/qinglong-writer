@@ -8,6 +8,7 @@ use chrono::Local;
 
 const BASE_URL: &str = "https://chat.deepseek.com/api/v0";
 const POW_WASM_URL: &str = "https://fe-static.deepseek.com/chat/static/sha3_wasm_bg.7b9ca65ddd.wasm";
+const RESPONSE_LOG_ENV: &str = "QINGLONG_WEB_RESPONSE_DEBUG";
 
 #[derive(Debug)]
 pub enum DeepSeekWebError {
@@ -121,7 +122,19 @@ fn response_log_dir() -> PathBuf {
         .join("logs")
 }
 
+fn response_logging_enabled() -> bool {
+    env::var(RESPONSE_LOG_ENV).ok().is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
 fn write_response_log(status: StatusCode, raw_body: &str, extracted_content: Option<&str>) -> Option<String> {
+    if !response_logging_enabled() {
+        return None;
+    }
     let directory = response_log_dir();
     fs::create_dir_all(&directory).ok()?;
     let filename = format!("deepseek_response_{}.log", Local::now().format("%Y%m%d_%H%M%S%.3f"));

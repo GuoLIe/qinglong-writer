@@ -46,6 +46,20 @@ export interface CreateFreeSessionInput { title: string; mode: FreeMode; context
 export interface UpdateFreeSessionInput { title: string; mode: FreeMode; contextType: FreeContextType; projectId?: string | null; customContext: string; modelProfileId?: string | null; pinned: boolean; }
 export interface ModelProfile { id: string; name: string; baseUrl: string; model: string; providerName: string; adapterMode: ModelAdapterMode; hasApiKey: boolean; isDefault: boolean; requestIntervalMs: number; createdAt: string; updatedAt: string; }
 export interface SaveModelProfileInput { id?: string; name: string; baseUrl: string; model: string; providerName: string; adapterMode: ModelAdapterMode; apiKey?: string; isDefault: boolean; requestIntervalMs: number; }
+/**
+ * The token itself is deliberately never returned to the renderer.  It stays in
+ * the Rust process until the user confirms that it should be bound to a profile.
+ */
+export interface WebLoginStatus {
+  profileId: string;
+  provider: string;
+  status: "idle" | "awaiting_login" | "token_ready" | "saved" | "cancelled" | "expired" | "error";
+  message: string;
+  profilePath: string;
+  tokenReady: boolean;
+  /** A backend-produced redacted preview, for example `sk-••••8a2f`; never the token itself. */
+  tokenPreview: string | null;
+}
 
 export interface SkillDefinition { id: string; slug: string; name: string; description: string; category: string; enabled: boolean; executable: boolean; activeVersionId: string; upstreamVersion: string; upstreamCommit: string; }
 export interface SkillVersion { id: string; skillId: string; version: string; status: "draft" | "published"; source: "builtin" | "user" | "upstream"; markdown: string; referencesJson: string; parametersJson: string; modelProfileId: string | null; parentVersionId: string | null; changelog: string; checksum: string; createdAt: string; publishedAt: string | null; }
