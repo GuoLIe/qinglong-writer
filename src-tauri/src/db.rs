@@ -98,6 +98,7 @@ pub fn initialize(database_path: PathBuf, settings_path: PathBuf) -> Result<AppS
         )
         .map_err(|error| error.to_string())?;
     apply_migrations(&mut connection)?;
+    recover_interrupted_media_jobs(&mut connection)?;
     seed_demo(&connection)?;
     seed_skill_catalog(&connection)?;
     migrate_default_model_profile(&connection, &settings_path)?;
@@ -108,6 +109,40 @@ pub fn initialize(database_path: PathBuf, settings_path: PathBuf) -> Result<AppS
         app_data_dir,
         cancelled_scan_jobs: Mutex::new(HashSet::new()),
     })
+}
+
+fn recover_interrupted_media_jobs(connection: &mut Connection) -> Result<(), String> {
+    let timestamp = now();
+    let transaction = connection.transaction().map_err(|error| error.to_string())?;
+    transaction
+        .execute(
+            "UPDATE video_assets SET status='failed',progress=0,error='上次视频提交在保存供应商任务 ID 前被中断；供应商可能已经受理并计费，请先确认或停止跟踪后再重试',updated_at=?
+             WHERE id IN (SELECT asset_id FROM video_jobs WHERE job_type='shot_video' AND status IN ('queued','in_progress') AND remote_job_id='')",
+            [timestamp.as_str()],
+        )
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute(
+            "UPDATE video_jobs SET status='submission_unknown',progress=0,error='上次视频提交在保存供应商任务 ID 前被中断；供应商可能已经受理并计费，请先确认或停止跟踪后再重试',updated_at=?,finished_at=NULL
+             WHERE job_type='shot_video' AND status IN ('queued','in_progress') AND remote_job_id=''",
+            [timestamp.as_str()],
+        )
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute(
+            "UPDATE video_assets SET status='failed',progress=0,error='上次本地生成任务被程序退出中断，请重新生成',updated_at=?
+             WHERE id IN (SELECT asset_id FROM video_jobs WHERE job_type<>'shot_video' AND status IN ('queued','in_progress') AND remote_job_id='')",
+            [timestamp.as_str()],
+        )
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute(
+            "UPDATE video_jobs SET status='failed',progress=0,error='上次本地生成任务被程序退出中断，请重新生成',updated_at=?,finished_at=?
+             WHERE job_type<>'shot_video' AND status IN ('queued','in_progress') AND remote_job_id=''",
+            params![timestamp, timestamp],
+        )
+        .map_err(|error| error.to_string())?;
+    transaction.commit().map_err(|error| error.to_string())
 }
 
 fn apply_migrations(connection: &mut Connection) -> Result<(), String> {
@@ -231,6 +266,93 @@ fn apply_migrations(connection: &mut Connection) -> Result<(), String> {
             CREATE INDEX IF NOT EXISTS free_sessions_updated_idx ON free_sessions(pinned DESC, updated_at DESC);
             CREATE INDEX IF NOT EXISTS free_messages_session_idx ON free_messages(session_id, created_at);
             PRAGMA user_version = 6;
+            "#,
+        ).map_err(|error| error.to_string())?;
+        transaction.commit().map_err(|error| error.to_string())?;
+    }
+    if version < 7 {
+        let transaction = connection.transaction().map_err(|error| error.to_string())?;
+        transaction.execute_batch(
+            r#"
+            PRAGMA user_version = 7;
+            "#,
+        ).map_err(|error| error.to_string())?;
+        transaction.commit().map_err(|error| error.to_string())?;
+    }
+    if version < 8 {
+        let transaction = connection.transaction().map_err(|error| error.to_string())?;
+        transaction.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS media_profiles (
+              id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              capability TEXT NOT NULL,
+              provider_name TEXT NOT NULL,
+              adapter_mode TEXT NOT NULL DEFAULT 'openai',
+              base_url TEXT NOT NULL,
+              model TEXT NOT NULL,
+              size TEXT NOT NULL,
+              is_default INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS project_video_settings (
+              project_id TEXT PRIMARY KEY,
+              image_profile_id TEXT,
+              video_profile_id TEXT,
+              aspect_ratio TEXT NOT NULL DEFAULT '9:16',
+              updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS video_assets (
+              id TEXT PRIMARY KEY,
+              project_id TEXT NOT NULL,
+              asset_type TEXT NOT NULL,
+              entity_id TEXT NOT NULL,
+              consistency_key TEXT NOT NULL DEFAULT '',
+              prompt TEXT NOT NULL DEFAULT '',
+              local_path TEXT NOT NULL DEFAULT '',
+              mime_type TEXT NOT NULL DEFAULT '',
+              provider_profile_id TEXT,
+              status TEXT NOT NULL DEFAULT 'missing',
+              remote_job_id TEXT NOT NULL DEFAULT '',
+              progress INTEGER NOT NULL DEFAULT 0,
+              error TEXT NOT NULL DEFAULT '',
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              UNIQUE(project_id, asset_type, entity_id)
+            );
+            CREATE TABLE IF NOT EXISTS video_jobs (
+              id TEXT PRIMARY KEY,
+              project_id TEXT NOT NULL,
+              asset_id TEXT NOT NULL,
+              provider_profile_id TEXT,
+              job_type TEXT NOT NULL,
+              remote_job_id TEXT NOT NULL DEFAULT '',
+              status TEXT NOT NULL,
+              progress INTEGER NOT NULL DEFAULT 0,
+              prompt TEXT NOT NULL DEFAULT '',
+              error TEXT NOT NULL DEFAULT '',
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              finished_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS media_profiles_capability_idx
+              ON media_profiles(capability, is_default DESC, created_at);
+            CREATE INDEX IF NOT EXISTS video_assets_project_idx
+              ON video_assets(project_id, asset_type, entity_id);
+            CREATE INDEX IF NOT EXISTS video_jobs_project_idx
+              ON video_jobs(project_id, created_at DESC);
+            PRAGMA user_version = 8;
+            "#,
+        ).map_err(|error| error.to_string())?;
+        transaction.commit().map_err(|error| error.to_string())?;
+    }
+    if version < 9 {
+        let transaction = connection.transaction().map_err(|error| error.to_string())?;
+        transaction.execute_batch(
+            r#"
+            DROP TABLE IF EXISTS toonflow_sync_mappings;
+            PRAGMA user_version = 9;
             "#,
         ).map_err(|error| error.to_string())?;
         transaction.commit().map_err(|error| error.to_string())?;
@@ -811,10 +933,24 @@ pub fn restore_trash(connection: &Connection, trash_id: &str) -> Result<(), Stri
     Ok(())
 }
 
+pub fn trash_target(connection: &Connection, trash_id: &str) -> Result<Option<(String, String)>, String> {
+    connection
+        .query_row(
+            "SELECT entity_type,entity_id FROM trash_items WHERE id=?",
+            [trash_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|error| error.to_string())
+}
+
 fn permanent_delete_entity(connection: &Connection, entity_type: &str, entity_id: &str) -> Result<(), String> {
     match entity_type {
         "project" => {
             connection.execute("DELETE FROM chapter_revisions WHERE chapter_id IN (SELECT id FROM chapters WHERE project_id=?)", [entity_id]).map_err(|error| error.to_string())?;
+            connection.execute("DELETE FROM video_jobs WHERE project_id=?", [entity_id]).map_err(|error| error.to_string())?;
+            connection.execute("DELETE FROM video_assets WHERE project_id=?", [entity_id]).map_err(|error| error.to_string())?;
+            connection.execute("DELETE FROM project_video_settings WHERE project_id=?", [entity_id]).map_err(|error| error.to_string())?;
             for table in ["chapter_analysis","chapters","artifacts","memory_items","generation_runs","review_issues","short_story_specs","project_extensions","project_research_links"] {
                 let sql = if table == "chapter_analysis" { "DELETE FROM chapter_analysis WHERE chapter_id IN (SELECT id FROM chapters WHERE project_id=?)".to_string() } else { format!("DELETE FROM {} WHERE project_id=?", table) };
                 connection.execute(&sql, [entity_id]).map_err(|error| error.to_string())?;

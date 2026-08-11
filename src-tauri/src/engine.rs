@@ -10,6 +10,9 @@ use std::{
 use tauri::State;
 
 const SYSTEM_PROMPT: &str = r#"你是青龙小说助手的长篇网文创作引擎。遵循以下原则：先确定读者情绪再设计故事；先大纲后正文；每章只加载写对本章必需的信息；主角拥有关键选择与收益结算权；终局底牌逐步释放。结构化任务只返回合法 JSON。禁止复刻具体作品、作者或角色，减少总结句、机械排比和无效注水。"#;
+const LONG_CHAPTER_TARGET_CHARS: usize = 3_000;
+const LONG_CHAPTER_MIN_CHARS: usize = 2_700;
+const LONG_CHAPTER_MAX_CHARS: usize = 3_300;
 static MODEL_REQUEST_SCHEDULE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
 #[derive(Debug)]
@@ -895,6 +898,38 @@ fn summary_from_content(content: &str) -> String {
     compact.chars().take(160).collect()
 }
 
+fn chapter_char_count(content: &str) -> usize {
+    content.chars().filter(|character| !character.is_whitespace()).count()
+}
+
+fn long_chapter_length_error(count: usize) -> String {
+    format!(
+        "长篇章节正文必须控制在 {}-{} 个中文字符（目标约 {} 字），当前 {} 字；请重试生成",
+        LONG_CHAPTER_MIN_CHARS, LONG_CHAPTER_MAX_CHARS, LONG_CHAPTER_TARGET_CHARS, count
+    )
+}
+
+fn validate_generated_chapter(generated: &GeneratedChapter) -> Result<(), String> {
+    if generated.title.trim().is_empty() || generated.content.trim().is_empty() || generated.summary.trim().is_empty() {
+        return Err("模型返回格式错误：title、content 和 summary 不得为空".into());
+    }
+    if generated.facts.is_empty() {
+        return Err("模型返回格式错误：facts 不得为空".into());
+    }
+    for fact in &generated.facts {
+        if !["character", "foreshadow", "timeline", "world", "relationship"].contains(&fact.r#type.as_str()) {
+            return Err(format!("模型返回格式错误：不支持的事实类型 {}", fact.r#type));
+        }
+        if fact.title.trim().is_empty() || fact.content.trim().is_empty() || !(1..=100).contains(&fact.importance) {
+            return Err("模型返回格式错误：事实标题、内容或重要度无效".into());
+        }
+    }
+    if generated.review.note.trim().is_empty() || generated.review.category.trim().is_empty() || !(1..=100).contains(&generated.review.score) {
+        return Err("模型返回格式错误：review 字段无效".into());
+    }
+    Ok(())
+}
+
 fn normalize_deslop_response(value: Value) -> Result<(String, String), String> {
     if !value.is_object() {
         return Err("去 AI 返回格式错误：顶层必须是 JSON 对象".into());
@@ -996,30 +1031,48 @@ async fn generated_chapter(bundle: &ProjectBundle, chapter_no: i64, settings: &S
     let recent = bundle.chapters.iter().filter(|item| item.status == "complete" && item.chapter_no < chapter_no).rev().take(3).map(|item| format!("第{}章：{}", item.chapter_no, item.summary)).collect::<Vec<_>>().join("\n");
     let memories = bundle.memory.iter().take(18).map(|item| format!("[{}] {}：{}", item.r#type, item.title, item.content)).collect::<Vec<_>>().join("\n");
     let unit_name = if bundle.project.kind == "short" { "节" } else { "章" };
-    let target = if bundle.project.kind == "short" { "800-1800" } else { "1800-2600" };
-    let prompt = format!("撰写《{}》第{}{}。\n本节细纲：{}\n核心设定：{}\n近期内容：{}\n相关记忆：{}\n目标{}个中文字符。短篇必须保持单一核心反转与情绪递增，长篇必须延续主线。返回 JSON：{{\"title\":\"标题\",\"content\":\"正文\",\"summary\":\"摘要\",\"facts\":[{{\"type\":\"character|foreshadow|timeline|world|relationship\",\"title\":\"\",\"content\":\"\",\"importance\":80}}],\"review\":{{\"score\":90,\"note\":\"审稿结论\",\"category\":\"节奏\"}}}}。", bundle.project.title, chapter_no, unit_name, chapter.outline, bible.chars().take(4500).collect::<String>(), recent, memories, target);
-    let Some((value, provider, tokens)) = request_json_with_skill(settings, skill_prompt, prompt).await.map_err(|error| error.to_string())? else {
-        return fallback_chapter(bundle, chapter_no);
+    let target = if bundle.project.kind == "short" { "800-1800" } else { "2700-3300（目标约3000）" };
+    let prompt = format!("撰写《{}》第{}{}。\n本节细纲：{}\n核心设定：{}\n近期内容：{}\n相关记忆：{}\n目标{}个中文字符（按去除空白后的正文字符数计算）。短篇必须保持单一核心反转与情绪递增；长篇正文必须严格控制在 2700-3300 字，目标约 3000 字，不能用摘要、重复句或无效注水凑字数，必须通过场景动作、对白、环境和心理推进达到长度要求。返回 JSON：{{\"title\":\"标题\",\"content\":\"正文\",\"summary\":\"摘要\",\"facts\":[{{\"type\":\"character|foreshadow|timeline|world|relationship\",\"title\":\"\",\"content\":\"\",\"importance\":80}}],\"review\":{{\"score\":90,\"note\":\"审稿结论\",\"category\":\"节奏\"}}}}。重要：type=character 时 title 只能填写人物的规范姓名或“规范姓名/别名”，能力、选择、身份变化等事实标题必须写入 content，不得拼接在人物姓名后。", bundle.project.title, chapter_no, unit_name, chapter.outline, bible.chars().take(4500).collect::<String>(), recent, memories, target);
+    let response = request_json_with_skill(settings, skill_prompt, prompt).await.map_err(|error| error.to_string())?;
+    let generated = match response {
+        Some((value, provider, tokens)) => normalize_generated_chapter(value, &chapter.title, chapter_no, provider, tokens)?,
+        None => {
+            let fallback = fallback_chapter(bundle, chapter_no)?;
+            if bundle.project.kind == "short" {
+                return Ok(fallback);
+            }
+            return Err("当前未配置写作模型；长篇章节必须使用模型生成并满足约 3000 字要求，请先在模型档案中配置并启用写作模型".into());
+        }
     };
-    let generated = normalize_generated_chapter(value, &chapter.title, chapter_no, provider, tokens)?;
-    if generated.title.trim().is_empty() || generated.content.trim().is_empty() || generated.summary.trim().is_empty() {
-        return Err("模型返回格式错误：title、content 和 summary 不得为空".into());
+    validate_generated_chapter(&generated)?;
+    if bundle.project.kind == "short" {
+        return Ok(generated);
     }
-    if generated.facts.is_empty() {
-        return Err("模型返回格式错误：facts 不得为空".into());
+
+    let count = chapter_char_count(&generated.content);
+    if (LONG_CHAPTER_MIN_CHARS..=LONG_CHAPTER_MAX_CHARS).contains(&count) {
+        return Ok(generated);
     }
-    for fact in &generated.facts {
-        if !["character", "foreshadow", "timeline", "world", "relationship"].contains(&fact.r#type.as_str()) {
-            return Err(format!("模型返回格式错误：不支持的事实类型 {}", fact.r#type));
-        }
-        if fact.title.trim().is_empty() || fact.content.trim().is_empty() || !(1..=100).contains(&fact.importance) {
-            return Err("模型返回格式错误：事实标题、内容或重要度无效".into());
-        }
+
+    let adjustment = if count < LONG_CHAPTER_MIN_CHARS {
+        "正文偏短。请在不改变剧情事实、人物关系、叙事视角和章末钩子的前提下，补充必要的场景动作、对白、环境和心理推进，使正文达到 2700-3300 个中文字符；禁止重复原句、写总结或注水。"
+    } else {
+        "正文偏长。请在不改变剧情事实、人物关系、叙事视角和章末钩子的前提下，删除重复表达、解释性复述和无效段落，使正文压缩到 2700-3300 个中文字符；不要删掉关键动作、线索和情绪转折。"
+    };
+    let repair_prompt = format!(
+        "《{}》第{}章刚生成的正文去除空白后为 {} 字，不符合本系统长篇章节约 3000 字的硬性要求。{}\n请返回完整 JSON，字段必须包含 title、content、summary、facts 和 review，content 必须是修复后的完整正文。原正文如下：\n{}",
+        bundle.project.title, chapter_no, count, adjustment, generated.content
+    );
+    let Some((repair_value, repair_provider, repair_tokens)) = request_json_with_skill(settings, skill_prompt, repair_prompt).await.map_err(|error| error.to_string())? else {
+        return Err(long_chapter_length_error(count));
+    };
+    let repaired = normalize_generated_chapter(repair_value, &generated.title, chapter_no, repair_provider, repair_tokens)?;
+    validate_generated_chapter(&repaired)?;
+    let repaired_count = chapter_char_count(&repaired.content);
+    if !(LONG_CHAPTER_MIN_CHARS..=LONG_CHAPTER_MAX_CHARS).contains(&repaired_count) {
+        return Err(long_chapter_length_error(repaired_count));
     }
-    if generated.review.note.trim().is_empty() || generated.review.category.trim().is_empty() || !(1..=100).contains(&generated.review.score) {
-        return Err("模型返回格式错误：review 字段无效".into());
-    }
-    Ok(generated)
+    Ok(repaired)
 }
 
 fn fallback_short_concept(bundle: &ProjectBundle) -> String {
@@ -1109,7 +1162,7 @@ pub async fn reanalyze_chapter(state: State<'_, db::AppState>, chapter_id: Strin
         (chapter, bundle, settings, skill_prompt)
     };
     if chapter.content.trim().is_empty() { return Err("章节正文为空，无法重新分析".into()); }
-    let prompt = format!("重新分析《{}》第{}{}的人工修订正文。仅基于当前正文重建摘要、记忆事实和审稿结论。返回 JSON：{{\"summary\":\"\",\"facts\":[{{\"type\":\"character|foreshadow|timeline|world|relationship\",\"title\":\"\",\"content\":\"\",\"importance\":80}}],\"review\":{{\"score\":90,\"note\":\"\",\"category\":\"节奏\"}}}}。正文：{}", bundle.project.title, chapter.chapter_no, if bundle.project.kind == "short" { "节" } else { "章" }, chapter.content);
+    let prompt = format!("重新分析《{}》第{}{}的人工修订正文。仅基于当前正文重建摘要、记忆事实和审稿结论。返回 JSON：{{\"summary\":\"\",\"facts\":[{{\"type\":\"character|foreshadow|timeline|world|relationship\",\"title\":\"\",\"content\":\"\",\"importance\":80}}],\"review\":{{\"score\":90,\"note\":\"\",\"category\":\"节奏\"}}}}。type=character 时 title 只能填写人物的规范姓名或“规范姓名/别名”，人物事实写入 content。正文：{}", bundle.project.title, chapter.chapter_no, if bundle.project.kind == "short" { "节" } else { "章" }, chapter.content);
     let analysis = if let Some((mut value, provider, tokens)) = request_json_with_skill(&settings, &skill_prompt, prompt).await.map_err(|error| error.to_string())? {
         let object = value.as_object_mut().ok_or_else(|| "模型返回格式错误：顶层必须是 JSON 对象".to_string())?;
         object.insert("provider".into(), Value::String(provider));
@@ -1427,6 +1480,21 @@ mod tests {
         let raw = "```json\n｛\"content\"：\"正文\"，\"summary\"：\"摘要\"，｝\n```";
         let value = parse_model_json(raw).expect("punctuation-repaired JSON should parse");
         assert_eq!(value.get("summary").and_then(Value::as_str), Some("摘要"));
+    }
+
+    #[test]
+    fn long_chapter_count_ignores_whitespace_and_accepts_target_range() {
+        let content = format!("{}\n\n{}", "字".repeat(1_500), "词".repeat(1_500));
+        let count = chapter_char_count(&content);
+        assert_eq!(count, LONG_CHAPTER_TARGET_CHARS);
+        assert!((LONG_CHAPTER_MIN_CHARS..=LONG_CHAPTER_MAX_CHARS).contains(&count));
+    }
+
+    #[test]
+    fn long_chapter_length_error_exposes_current_count() {
+        let error = long_chapter_length_error(2_100);
+        assert!(error.contains("2700-3300"));
+        assert!(error.contains("2100"));
     }
 
     #[test]

@@ -63,20 +63,35 @@ export interface BrowserSessionStatus { status: "running" | "stopped" | "unavail
 export interface VideoCharacter {
   id: string;
   name: string;
+  aliases: string[];
   description: string;
   chapterNo: number;
   importance: number;
   consistencyKey: string;
   locked: boolean;
+  conflicts: string[];
+}
+export interface VideoShot {
+  id: string;
+  index: number;
+  summary: string;
+  camera: string;
+  imagePrompt: string;
+  videoPrompt: string;
+  characters: string[];
+  consistencyKeys: string[];
+  durationSeconds: number;
 }
 export interface VideoScene {
   id: string;
+  sourceChapterId: string;
   chapterNo: number;
   title: string;
   summary: string;
   characters: string[];
   shotCount: number;
   status: "ready" | "draft";
+  shots: VideoShot[];
 }
 export interface VideoWorkbenchStats {
   characters: number;
@@ -97,17 +112,78 @@ export interface VideoWorkbench {
   warnings: string[];
   ready: boolean;
 }
-export interface ToonflowServiceStatus {
-  reachable: boolean;
+export type MediaCapability = "image" | "video";
+export interface MediaProfile {
+  id: string;
+  name: string;
+  capability: MediaCapability;
+  providerName: string;
+  adapterMode: "openai";
   baseUrl: string;
-  httpStatus: number | null;
-  version: string | null;
-  message: string;
+  model: string;
+  size: string;
+  hasApiKey: boolean;
+  isDefault: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
-export interface ToonflowSyncResult {
-  toonflowProjectId: number;
-  projectName: string;
-  chaptersSynced: number;
-  charactersSynced: number;
-  message: string;
+export interface SaveMediaProfileInput {
+  id?: string;
+  name: string;
+  capability: MediaCapability;
+  providerName: string;
+  adapterMode: "openai";
+  baseUrl: string;
+  model: string;
+  size: string;
+  apiKey?: string;
+  isDefault: boolean;
+}
+export interface VideoProjectSettings {
+  projectId: string;
+  imageProfileId: string | null;
+  videoProfileId: string | null;
+  aspectRatio: string;
+  updatedAt: string;
+}
+export interface VideoAsset {
+  id: string;
+  projectId: string;
+  assetType: "character_reference" | "storyboard_image" | "shot_video" | "scene_video" | "project_video";
+  entityId: string;
+  consistencyKey: string;
+  prompt: string;
+  providerProfileId: string | null;
+  status: "missing" | "queued" | "in_progress" | "complete" | "stale" | "failed";
+  progress: number;
+  mimeType: string;
+  hasFile: boolean;
+  error: string;
+  createdAt: string;
+  updatedAt: string;
+}
+export interface VideoJob {
+  id: string;
+  projectId: string;
+  assetId: string;
+  providerProfileId: string | null;
+  jobType: string;
+  remoteJobId: string;
+  status: "queued" | "in_progress" | "submission_unknown" | "complete" | "failed" | "cancelled";
+  progress: number;
+  prompt: string;
+  error: string;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+}
+export interface RenderEngineStatus { available: boolean; message: string; }
+export interface VideoProductionState {
+  workbench: VideoWorkbench;
+  profiles: MediaProfile[];
+  settings: VideoProjectSettings;
+  assets: VideoAsset[];
+  jobs: VideoJob[];
+  characterReferencesReady: boolean;
+  renderEngine: RenderEngineStatus;
 }

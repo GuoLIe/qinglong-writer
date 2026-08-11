@@ -33,6 +33,11 @@ yarn-error.log*
 # typescript
 /desktop-dist/
 /src-tauri/target/
+/src-tauri/.cache/
+/src-tauri/resources/ffmpeg/ffmpeg.exe
+/src-tauri/resources/ffmpeg/LICENSE.txt
+/src-tauri/resources/ffmpeg/SOURCE.txt
+/src-tauri/resources/ffmpeg/.prepared-sha256
 *.tsbuildinfo
 
 # local development

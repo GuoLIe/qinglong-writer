@@ -10,6 +10,8 @@
     "build": "tauri build",
     "dev:ui": "vite --config vite.desktop.config.ts",
     "build:ui": "vite build --config vite.desktop.config.ts",
+    "prepare:ffmpeg": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-ffmpeg.ps1",
+    "build:bundle-ui": "npm run prepare:ffmpeg && npm run build:ui",
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm run build:ui && cargo check --manifest-path src-tauri/Cargo.toml"
   },

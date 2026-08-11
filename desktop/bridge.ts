@@ -2,7 +2,7 @@ import type {
   BrowserSessionStatus, ChapterRevision, CreateProjectInput, CreateScanJobInput, EngineInfo, ModelConversation, ModelProfile,
   PremiseAssistInput, PremiseAssistResponse, ProjectBundle, SaveModelProfileInput, SaveSkillDraftInput, ScanBundle, ScanJob, SkillDefinition,
   DeslopChapterInput, SkillUpdateResult, SkillVersion, StoryProject, TrashItem, UpdateChapterInput, ChapterAssistInput, ChapterAssistResponse, FreeSession, FreeSessionBundle,
-  CreateFreeSessionInput, UpdateFreeSessionInput, ToonflowServiceStatus, ToonflowSyncResult, VideoWorkbench,
+  CreateFreeSessionInput, UpdateFreeSessionInput, MediaProfile, SaveMediaProfileInput, VideoProductionState,
 } from "./types";
 
 export interface DesktopModelSettings { baseUrl: string; model: string; providerName: string; adapterMode: "openai" | "deepseek_web" | "zhipu_web"; hasApiKey: boolean; apiKey?: string; requestIntervalMs: number; }
@@ -62,11 +62,26 @@ export const api = {
   browserStatus: () => invoke<BrowserSessionStatus>("get_browser_status"),
   launchBrowser: () => invoke<BrowserSessionStatus>("launch_scan_browser"),
   exportNovel: (projectId: string) => invoke<string | null>("export_novel", { projectId }),
-  videoWorkbench: (projectId: string) => invoke<VideoWorkbench>("get_video_workbench", { projectId }),
-  exportToonflowPackage: (projectId: string) => invoke<string | null>("export_toonflow_package", { projectId }),
-  checkToonflowService: (baseUrl: string) => invoke<ToonflowServiceStatus>("check_toonflow_service", { baseUrl }),
-  syncProjectToToonflow: (projectId: string, baseUrl: string, username: string, password: string) =>
-    invoke<ToonflowSyncResult>("sync_project_to_toonflow", { projectId, baseUrl, username, password }),
+  videoProduction: (projectId: string) => invoke<VideoProductionState>("get_video_production", { projectId }),
+  mediaProfiles: () => invoke<MediaProfile[]>("list_media_profiles"),
+  saveMediaProfile: (input: SaveMediaProfileInput) => invoke<MediaProfile>("save_media_profile", { input }),
+  deleteMediaProfile: (profileId: string) => invoke<MediaProfile[]>("delete_media_profile", { profileId }),
+  saveVideoSettings: (projectId: string, imageProfileId: string | null, videoProfileId: string | null) =>
+    invoke<VideoProductionState>("save_video_project_settings", { input: { projectId, imageProfileId, videoProfileId } }),
+  generateCharacterReference: (projectId: string, characterId: string, profileId: string) =>
+    invoke<VideoProductionState>("generate_character_reference", { projectId, characterId, profileId }),
+  importCharacterReference: (projectId: string, characterId: string) =>
+    invoke<VideoProductionState | null>("import_character_reference", { projectId, characterId }),
+  generateStoryboardImage: (projectId: string, shotId: string, profileId: string) =>
+    invoke<VideoProductionState>("generate_storyboard_image", { projectId, shotId, profileId }),
+  startShotVideo: (projectId: string, shotId: string, profileId: string) =>
+    invoke<VideoProductionState>("start_shot_video", { projectId, shotId, profileId }),
+  refreshVideoJobs: (projectId: string) => invoke<VideoProductionState>("refresh_video_jobs", { projectId }),
+  abandonVideoJob: (projectId: string, jobId: string) => invoke<VideoProductionState>("abandon_video_job", { projectId, jobId }),
+  videoAssetPreviewPath: (assetId: string) => invoke<string>("get_video_asset_preview_path", { assetId }),
+  exportVideoAsset: (assetId: string) => invoke<string | null>("export_video_asset", { assetId }),
+  composeSceneVideo: (projectId: string, sceneId: string) => invoke<VideoProductionState>("compose_scene_video", { projectId, sceneId }),
+  composeProjectVideo: (projectId: string) => invoke<VideoProductionState>("compose_project_video", { projectId }),
 };
 
 export async function getDesktopModelSettings() { return invoke<DesktopModelSettings>("get_model_settings"); }

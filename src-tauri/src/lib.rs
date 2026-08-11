@@ -2,9 +2,10 @@ mod browser;
 mod db;
 mod deepseek_web;
 mod engine;
+mod media;
 mod models;
 mod scan;
-mod toonflow;
+mod video_plan;
 mod zhipu_web;
 
 use db::AppState;
@@ -164,14 +165,34 @@ fn restore_trash_item(state: State<'_, AppState>, trash_id: String) -> Result<()
 
 #[tauri::command]
 fn permanently_delete_trash_item(state: State<'_, AppState>, trash_id: String) -> Result<(), String> {
-    let mut connection = state.db.lock().map_err(|_| locked())?;
-    db::permanent_delete_trash(&mut connection, &trash_id)
+    let project_id = {
+        let mut connection = state.db.lock().map_err(|_| locked())?;
+        let target = db::trash_target(&connection, &trash_id)?;
+        db::permanent_delete_trash(&mut connection, &trash_id)?;
+        target.and_then(|(entity_type, entity_id)| (entity_type == "project").then_some(entity_id))
+    };
+    if let Some(project_id) = project_id {
+        media::delete_project_media_files(&state, &project_id)?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
 fn empty_trash(state: State<'_, AppState>) -> Result<(), String> {
-    let mut connection = state.db.lock().map_err(|_| locked())?;
-    db::empty_trash(&mut connection)
+    let project_ids = {
+        let mut connection = state.db.lock().map_err(|_| locked())?;
+        let project_ids = db::list_trash(&connection)?
+            .into_iter()
+            .filter(|item| item.entity_type == "project")
+            .map(|item| item.entity_id)
+            .collect::<Vec<_>>();
+        db::empty_trash(&mut connection)?;
+        project_ids
+    };
+    for project_id in project_ids {
+        media::delete_project_media_files(&state, &project_id)?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -460,7 +481,9 @@ pub fn run() {
         .setup(|app| {
             let app_data = app.path().app_data_dir()?;
             let state = db::initialize(app_data.join("qinglong-story.db"), app_data.join("model-settings.json")).map_err(std::io::Error::other)?;
-            app.manage(state); Ok(())
+            app.manage(state);
+            media::start_video_job_monitor(app.handle().clone());
+            Ok(())
         })
         .invoke_handler(tauri::generate_handler![
         list_projects, get_project_bundle, create_project, update_project_status, generate_next_step,
@@ -476,8 +499,14 @@ pub fn run() {
             list_skills, list_skill_versions, save_skill_draft, publish_skill_version, activate_skill_version, set_skill_enabled, check_skill_updates,
             create_scan_job, list_scan_jobs, get_scan_bundle, scan::run_scan_job, scan::cancel_scan_job, attach_scan_report,
             browser::get_browser_status, browser::launch_scan_browser,
-            toonflow::get_video_workbench, toonflow::export_toonflow_package,
-            toonflow::check_toonflow_service, toonflow::sync_project_to_toonflow,
+            video_plan::get_video_workbench,
+            media::get_video_production, media::list_media_profiles, media::save_media_profile, media::delete_media_profile,
+            media::save_video_project_settings, media::generate_character_reference,
+            media::import_character_reference, media::generate_storyboard_image,
+            media::start_shot_video, media::refresh_video_jobs,
+            media::abandon_video_job,
+            media::get_video_asset_preview_path, media::export_video_asset,
+            media::compose_scene_video, media::compose_project_video,
             export_novel, export_free_session
         ])
         .run(tauri::generate_context!())
