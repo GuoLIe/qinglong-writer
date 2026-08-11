@@ -196,6 +196,62 @@ fn remove_trailing_commas(raw: &str) -> String {
     output
 }
 
+fn salvage_unclosed_root_object(raw: &str) -> Option<Value> {
+    let mut trimmed = raw.trim_matches(|character: char| character.is_whitespace() || character == '\u{feff}');
+    if let Some(fenced) = trimmed.strip_prefix("```") {
+        let newline = fenced.find('\n')?;
+        let language = fenced[..newline].trim();
+        if !language.is_empty() && !language.eq_ignore_ascii_case("json") {
+            return None;
+        }
+        trimmed = &fenced[newline + 1..];
+        let without_whitespace = trimmed.trim_end();
+        trimmed = without_whitespace.strip_suffix("```").unwrap_or(without_whitespace).trim_end();
+    }
+
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+
+    let mut stack = Vec::new();
+    let mut inside_string = false;
+    let mut escaped = false;
+    for character in trimmed.chars() {
+        if inside_string {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                inside_string = false;
+            }
+            continue;
+        }
+        match character {
+            '"' => inside_string = true,
+            '{' | '[' => stack.push(character),
+            '}' => {
+                if stack.pop() != Some('{') {
+                    return None;
+                }
+            }
+            ']' => {
+                if stack.pop() != Some('[') {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Only repair the narrow case where every nested value is complete and
+    // the sole missing delimiter is the root object's final closing brace.
+    if inside_string || escaped || stack != ['{'] {
+        return None;
+    }
+    serde_json::from_str::<Value>(&format!("{trimmed}}}")).ok().filter(Value::is_object)
+}
+
 fn parse_json_candidate(raw: &str) -> Option<Value> {
     let trimmed = raw.trim_matches(|character: char| character.is_whitespace() || character == '\u{feff}');
     if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
@@ -203,6 +259,9 @@ fn parse_json_candidate(raw: &str) -> Option<Value> {
     }
     let comma_repaired = remove_trailing_commas(trimmed);
     if let Ok(value) = serde_json::from_str::<Value>(&comma_repaired) {
+        return Some(value);
+    }
+    if let Some(value) = salvage_unclosed_root_object(trimmed) {
         return Some(value);
     }
     for (start, byte) in trimmed.as_bytes().iter().enumerate() {
@@ -217,6 +276,58 @@ fn parse_json_candidate(raw: &str) -> Option<Value> {
         if let Ok(value) = serde_json::from_str::<Value>(&candidate) {
             return Some(value);
         }
+    }
+    None
+}
+
+fn salvage_truncated_markdown_json(raw: &str) -> Option<Value> {
+    let mut trimmed = raw.trim_matches(|character: char| character.is_whitespace() || character == '\u{feff}');
+    if let Some(fenced) = trimmed.strip_prefix("```") {
+        let newline = fenced.find('\n')?;
+        let language = fenced[..newline].trim();
+        if !language.is_empty() && !language.eq_ignore_ascii_case("json") {
+            return None;
+        }
+        trimmed = &fenced[newline + 1..];
+    }
+
+    let marker = "\"markdown\"";
+    let key_start = trimmed.find(marker)?;
+    if !trimmed[..key_start]
+        .chars()
+        .all(|character| character.is_whitespace() || character == '{')
+    {
+        return None;
+    }
+    let after_key = &trimmed[key_start + marker.len()..];
+    let after_colon = after_key.trim_start().strip_prefix(':')?.trim_start();
+    let encoded = after_colon.strip_prefix('"')?;
+
+    let mut escaped = false;
+    for character in encoded.chars() {
+        if escaped {
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else if character == '"' {
+            // A closed string with an invalid remainder is not a truncation
+            // repair case; leave it to the strict parser and schema checks.
+            return None;
+        }
+    }
+
+    let mut end = encoded.len();
+    for _ in 0..=6 {
+        let candidate = format!("\"{}\"", &encoded[..end]);
+        if let Ok(markdown) = serde_json::from_str::<String>(&candidate) {
+            if !markdown.trim().is_empty() {
+                return Some(json!({ "markdown": markdown }));
+            }
+        }
+        let Some((previous, _)) = encoded[..end].char_indices().next_back() else {
+            break;
+        };
+        end = previous;
     }
     None
 }
@@ -238,6 +349,13 @@ fn parse_model_json(raw: &str) -> Option<Value> {
         if let Some(value) = parse_json_candidate(&normalized) {
             return Some(value);
         }
+    }
+
+    // DeepSeek's web endpoint can stop at its output limit while a large
+    // markdown value is still open. Preserve the usable markdown and let the
+    // task-specific layer fill optional structured details with fallbacks.
+    if let Some(value) = salvage_truncated_markdown_json(&cleaned) {
+        return Some(value);
     }
 
     let trimmed = normalized.trim_matches(|character: char| character.is_whitespace() || character == '\u{feff}');
@@ -1265,18 +1383,14 @@ pub async fn execute(state: State<'_, db::AppState>, project_id: String) -> Resu
         }
         "outline" => {
             let bible = bundle.artifacts.iter().find(|item| item.kind == "story_bible").map(|item| item.content.as_str()).unwrap_or("无");
-            let prompt = format!("根据故事圣经设计《{}》四阶段全书大纲，并给出前12章细纲。总章节数：{}。故事圣经：{}。返回 JSON：{{\"markdown\":\"全书大纲\",\"chapters\":[{{\"chapterNo\":1,\"title\":\"\",\"outline\":\"本章目标、关键选择、冲突、收益、钩子\"}}]}}。", bundle.project.title, bundle.project.total_chapters, bible.chars().take(6000).collect::<String>());
+            let prompt = format!("根据故事圣经设计《{}》四阶段全书大纲，并给出前12章细纲。总章节数严格为 {}，不得出现超出总章节数的章节。markdown 只写四阶段摘要和分卷规划，不逐章展开、不写章节正文，控制在 5000 个中文字符以内；chapters 只包含第 1 至 12 章，每章给出本章目标、关键选择、冲突、收益和钩子。只返回合法 JSON，不要 Markdown 代码围栏：{{\"markdown\":\"全书大纲\",\"chapters\":[{{\"chapterNo\":1,\"title\":\"\",\"outline\":\"本章目标、关键选择、冲突、收益、钩子\"}}]}}。故事圣经：{}。", bundle.project.title, bundle.project.total_chapters, bible.chars().take(6000).collect::<String>());
             let response = request_json_with_skill(&settings, &skill_prompt, prompt).await.map_err(|error| error.to_string())?;
             let (markdown, supplied, tokens) = match response {
                 Some((value, _, tokens)) => {
                     let markdown = value.get("markdown").and_then(Value::as_str).filter(|value| !value.trim().is_empty())
                         .ok_or_else(|| "模型返回格式错误：markdown 缺失或为空".to_string())?;
-                    let supplied = value.get("chapters").and_then(Value::as_array)
-                        .ok_or_else(|| "模型返回格式错误：chapters 必须是数组".to_string())?;
-                    if supplied.is_empty() {
-                        return Err("模型返回格式错误：chapters 不得为空".into());
-                    }
-                    for item in supplied {
+                    let supplied = value.get("chapters").and_then(Value::as_array).cloned().unwrap_or_default();
+                    for item in &supplied {
                         let chapter_no = item.get("chapterNo").and_then(Value::as_i64)
                             .ok_or_else(|| "模型返回格式错误：chapterNo 必须是整数".to_string())?;
                         let title = item.get("title").and_then(Value::as_str).filter(|value| !value.trim().is_empty());
@@ -1285,7 +1399,7 @@ pub async fn execute(state: State<'_, db::AppState>, project_id: String) -> Resu
                             return Err("模型返回格式错误：章节编号、标题或细纲无效".into());
                         }
                     }
-                    (markdown.to_string(), supplied.clone(), tokens)
+                    (markdown.to_string(), supplied, tokens)
                 }
                 None => (fallback_outline(&bundle.project), Vec::new(), 0),
             };
@@ -1396,6 +1510,38 @@ mod tests {
         let value = parse_model_json(raw).expect("wrapped JSON should parse");
         assert_eq!(value.get("summary").and_then(Value::as_str), Some("摘要"));
         assert_eq!(value.get("content").and_then(Value::as_str), Some("正文 {带花括号}"));
+    }
+
+    #[test]
+    fn model_json_parser_salvages_truncated_markdown_string() {
+        let raw = "```json\n{\n  \"markdown\": \"# Outline\\n- First arc\\n- Second arc";
+        let value = parse_model_json(raw).expect("truncated markdown should be salvaged");
+        assert_eq!(
+            value.get("markdown").and_then(Value::as_str),
+            Some("# Outline\n- First arc\n- Second arc")
+        );
+        assert!(value.get("chapters").is_none());
+    }
+
+    #[test]
+    fn model_json_parser_salvages_root_object_missing_final_brace() {
+        let raw = "```json\n{\n  \"title\": \"First chapter\",\n  \"content\": \"Body\",\n  \"facts\": [{\"type\": \"timeline\", \"importance\": 80}],\n  \"review\": {\"score\": 88}\n```";
+        let value = parse_model_json(raw).expect("root object should be salvaged");
+        assert!(value.is_object());
+        assert_eq!(value.get("title").and_then(Value::as_str), Some("First chapter"));
+        assert_eq!(value.get("facts").and_then(Value::as_array).map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn root_object_salvage_rejects_other_syntax_errors() {
+        let raw = "```json\n{\"title\": \"First chapter\" \"content\": \"Body\"\n```";
+        assert!(salvage_unclosed_root_object(raw).is_none());
+    }
+
+    #[test]
+    fn model_json_parser_does_not_salvage_other_truncated_fields() {
+        let raw = "```json\n{\"content\":\"unfinished";
+        assert!(parse_model_json(raw).is_none());
     }
 
     #[test]

@@ -147,3 +147,8 @@ button.primary { color: #fff; background: #315d49; }.primary.accent { color: #20
 .chapter-ai-composer button { padding: 7px 9px; font-size: 9px; }
 .chapter-side-panel > .revision-panel { min-height: 220px; overflow: visible; border-left: 0; background: transparent; }
 .token-debug-warning { padding: 6px 8px; color: #7c5a25; border-radius: 6px; background: #fff7df; }
+.profile-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; }
+.profile-list .default-action { color: #326349; border-color: #9fc0aa; background: #eef7f0; }
+.profile-list .default-action:hover { border-color: #4f8b69; background: #e1ede5; }
+.profile-list .default-action:disabled { cursor: wait; opacity: .6; }
+.profile-list h3 .default-badge { color: #fff; background: #357255; }
