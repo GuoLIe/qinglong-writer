@@ -491,6 +491,27 @@ pub async fn assist_premise(state: State<'_, db::AppState>, input: PremiseAssist
     normalize_premise_response(value)
 }
 
+fn free_creation_document_context(artifacts: &[StoryArtifact], max_chars: usize) -> String {
+    let sections = artifacts.iter()
+        .filter(|artifact| {
+            (artifact.kind.starts_with("free_note_") || artifact.kind == "free_import")
+                && !artifact.content.trim().is_empty()
+        })
+        .map(|artifact| format!(
+            "## {}\n{}",
+            artifact.title.trim(),
+            artifact.content.trim().chars().take(4_000).collect::<String>(),
+        ))
+        .collect::<Vec<_>>();
+    if sections.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    format!(
+        "用户从自由创作保存的核心文档（属于已确认的项目资料，必须读取并遵守）：\n{}",
+        sections.join("\n\n"),
+    ).chars().take(max_chars).collect()
+}
+
 fn free_context_text(bundle: Option<&ProjectBundle>, context_type: &str, custom_context: &str) -> String {
     if context_type == "custom" {
         return custom_context.trim().chars().take(12_000).collect();
@@ -501,6 +522,12 @@ fn free_context_text(bundle: Option<&ProjectBundle>, context_type: &str, custom_
         "项目：{}\n题材：{}\n平台：{}\n一句话创意：{}\n创作基调：{}\n",
         project.title, project.genre, project.platform, project.premise, project.tone
     );
+    let free_creation_documents = free_creation_document_context(&bundle.artifacts, 6_000);
+    if !free_creation_documents.is_empty() {
+        output.push_str("\n");
+        output.push_str(&free_creation_documents);
+        output.push_str("\n");
+    }
     match context_type {
         "story_bible" => {
             if let Some(artifact) = bundle.artifacts.iter().find(|item| item.kind == "story_bible" || item.kind == "short_concept") {
@@ -518,7 +545,10 @@ fn free_context_text(bundle: Option<&ProjectBundle>, context_type: &str, custom_
             }
         }
         "project" => {
-            for artifact in bundle.artifacts.iter().take(4) {
+            for artifact in bundle.artifacts.iter()
+                .filter(|item| !item.kind.starts_with("free_note_") && item.kind != "free_import")
+                .take(4)
+            {
                 output.push_str(&format!("\n{}：\n{}", artifact.title, artifact.content));
             }
             if let Some(chapter) = bundle.chapters.iter().max_by_key(|item| item.chapter_no) {
@@ -753,8 +783,10 @@ pub async fn assist_chapter(state: State<'_, db::AppState>, input: ChapterAssist
     let (settings, prompt) = {
         let connection = state.db.lock().map_err(|_| "本地数据库锁定失败".to_string())?;
         let chapter = db::get_chapter(&connection, &input.chapter_id)?;
-        let project = db::get_project(&connection, &chapter.project_id)?;
         let settings = db::settings_for_profile(&connection, input.model_profile_id.as_deref(), &state.settings_path)?;
+        let bundle = db::get_bundle(&connection, &chapter.project_id, db::engine_info(&settings))?;
+        let project = &bundle.project;
+        let free_creation_documents = free_creation_document_context(&bundle.artifacts, 6_000);
         let history = input.history.iter()
             .filter(|message| ["user", "assistant"].contains(&message.role.as_str()) && !message.content.trim().is_empty())
             .rev()
@@ -772,6 +804,7 @@ pub async fn assist_chapter(state: State<'_, db::AppState>, input: ChapterAssist
         let prompt = format!(
             "你是中文网络小说的章节编辑和共同作者。请围绕项目《{}》第{}{}协助用户修改当前章节。\n\
 项目题材：{}；项目创意：{}；创作基调：{}。\n\
+自由创作核心文档：{}\n\
 当前章节标题：{}\n当前细纲：{}\n当前摘要：{}\n当前正文：{}\n\n\
 最近协作对话：{}\n\n本轮要求：{}\n\n\
 工作模式：{}。\n只返回合法 JSON，不要 Markdown 代码围栏。必须返回 reply 和 changes；只有在确实需要改稿时才返回 proposedTitle、proposedOutline、proposedContent、proposedSummary。\
@@ -782,6 +815,7 @@ pub async fn assist_chapter(state: State<'_, db::AppState>, input: ChapterAssist
             project.genre,
             project.premise,
             project.tone,
+            if free_creation_documents.is_empty() { "无" } else { free_creation_documents.as_str() },
             request_title,
             request_outline,
             request_summary,
@@ -993,11 +1027,12 @@ fn normalize_generated_chapter(
 async fn generated_chapter(bundle: &ProjectBundle, chapter_no: i64, settings: &StoredModelSettings, skill_prompt: &str) -> Result<GeneratedChapter, String> {
     let chapter = bundle.chapters.iter().find(|item| item.chapter_no == chapter_no).ok_or_else(|| "章节细纲不存在".to_string())?;
     let bible = bundle.artifacts.iter().find(|item| item.kind == "story_bible" || item.kind == "short_concept").map(|item| item.content.as_str()).unwrap_or("无");
+    let free_creation_documents = free_creation_document_context(&bundle.artifacts, 6_000);
     let recent = bundle.chapters.iter().filter(|item| item.status == "complete" && item.chapter_no < chapter_no).rev().take(3).map(|item| format!("第{}章：{}", item.chapter_no, item.summary)).collect::<Vec<_>>().join("\n");
     let memories = bundle.memory.iter().take(18).map(|item| format!("[{}] {}：{}", item.r#type, item.title, item.content)).collect::<Vec<_>>().join("\n");
     let unit_name = if bundle.project.kind == "short" { "节" } else { "章" };
     let target = if bundle.project.kind == "short" { "800-1800" } else { "1800-2600" };
-    let prompt = format!("撰写《{}》第{}{}。\n本节细纲：{}\n核心设定：{}\n近期内容：{}\n相关记忆：{}\n目标{}个中文字符。短篇必须保持单一核心反转与情绪递增，长篇必须延续主线。返回 JSON：{{\"title\":\"标题\",\"content\":\"正文\",\"summary\":\"摘要\",\"facts\":[{{\"type\":\"character|foreshadow|timeline|world|relationship\",\"title\":\"\",\"content\":\"\",\"importance\":80}}],\"review\":{{\"score\":90,\"note\":\"审稿结论\",\"category\":\"节奏\"}}}}。", bundle.project.title, chapter_no, unit_name, chapter.outline, bible.chars().take(4500).collect::<String>(), recent, memories, target);
+    let prompt = format!("撰写《{}》第{}{}。\n本节细纲：{}\n核心设定：{}\n自由创作核心文档：{}\n近期内容：{}\n相关记忆：{}\n目标{}个中文字符。自由创作核心文档是用户已确认的设定，必须在正文中保持一致。短篇必须保持单一核心反转与情绪递增，长篇必须延续主线。返回 JSON：{{\"title\":\"标题\",\"content\":\"正文\",\"summary\":\"摘要\",\"facts\":[{{\"type\":\"character|foreshadow|timeline|world|relationship\",\"title\":\"\",\"content\":\"\",\"importance\":80}}],\"review\":{{\"score\":90,\"note\":\"审稿结论\",\"category\":\"节奏\"}}}}。", bundle.project.title, chapter_no, unit_name, chapter.outline, bible.chars().take(4500).collect::<String>(), if free_creation_documents.is_empty() { "无" } else { free_creation_documents.as_str() }, recent, memories, target);
     let Some((value, provider, tokens)) = request_json_with_skill(settings, skill_prompt, prompt).await.map_err(|error| error.to_string())? else {
         return fallback_chapter(bundle, chapter_no);
     };
@@ -1171,12 +1206,18 @@ pub async fn execute(state: State<'_, db::AppState>, project_id: String) -> Resu
         db::update_project(&connection, &project_id, None, Some("running"), None, None)?;
         id
     };
+    let free_creation_documents = free_creation_document_context(&bundle.artifacts, 8_000);
+    let free_creation_documents = if free_creation_documents.is_empty() {
+        "无".to_string()
+    } else {
+        free_creation_documents
+    };
 
     let result: Result<(), String> = async {
       match bundle.project.stage.as_str() {
         "short_concept" => {
             let spec = bundle.short_spec.as_ref().ok_or_else(|| "短篇创作设置不存在".to_string())?;
-            let prompt = format!("为短篇小说《{}》建立创作卡。平台模板：{}；目标情绪：{}；视角：{}；题材：{}；创意：{}。只保留一个核心反转，设计可在 {} 字内完成的情绪曲线。返回 JSON：{{\"markdown\":\"完整创作卡\",\"coreReversal\":\"一句话核心反转\"}}。", bundle.project.title, spec.platform_template, spec.target_emotion, spec.point_of_view, bundle.project.genre, bundle.project.premise, bundle.project.target_words);
+            let prompt = format!("为短篇小说《{}》建立创作卡。平台模板：{}；目标情绪：{}；视角：{}；题材：{}；创意：{}。用户已从自由创作保存的核心文档：{}。这些文档是已确认的项目资料，必须读取并融入创作卡。只保留一个核心反转，设计可在 {} 字内完成的情绪曲线。返回 JSON：{{\"markdown\":\"完整创作卡\",\"coreReversal\":\"一句话核心反转\"}}。", bundle.project.title, spec.platform_template, spec.target_emotion, spec.point_of_view, bundle.project.genre, bundle.project.premise, free_creation_documents, bundle.project.target_words);
             let response = request_json_with_skill(&settings, &skill_prompt, prompt).await.map_err(|error| error.to_string())?;
             let (markdown, reversal, tokens) = match response {
                 Some((value, _, tokens)) => {
@@ -1198,7 +1239,7 @@ pub async fn execute(state: State<'_, db::AppState>, project_id: String) -> Resu
         }
         "short_outline" => {
             let concept = bundle.artifacts.iter().find(|item| item.kind == "short_concept").map(|item| item.content.as_str()).unwrap_or("无");
-            let prompt = format!("把《{}》拆成 {} 节短篇大纲。必须只有一条主冲突，反转前有公平铺垫，每节推进不可逆动作。创作卡：{}。返回 JSON：{{\"markdown\":\"完整分节大纲\",\"chapters\":[{{\"chapterNo\":1,\"title\":\"\",\"outline\":\"\"}}]}}。", bundle.project.title, bundle.project.total_chapters, concept);
+            let prompt = format!("把《{}》拆成 {} 节短篇大纲。必须只有一条主冲突，反转前有公平铺垫，每节推进不可逆动作。创作卡：{}。用户已从自由创作保存的核心文档：{}。必须将这些已确认资料体现在分节规划中。返回 JSON：{{\"markdown\":\"完整分节大纲\",\"chapters\":[{{\"chapterNo\":1,\"title\":\"\",\"outline\":\"\"}}]}}。", bundle.project.title, bundle.project.total_chapters, concept, free_creation_documents);
             let response = request_json_with_skill(&settings, &skill_prompt, prompt).await.map_err(|error| error.to_string())?;
             let (markdown, supplied, tokens) = match response {
                 Some((value, _, tokens)) => {
@@ -1248,7 +1289,7 @@ pub async fn execute(state: State<'_, db::AppState>, project_id: String) -> Resu
             db::finish_run(&connection, &run_id, "短篇终审完成，项目已可导出", 0, "complete")
         }
         "setup" => {
-            let prompt = format!("为长篇小说《{}》建立故事圣经。题材：{}；平台：{}；预计字数：{}；基调：{}；创意：{}。返回 JSON：{{\"markdown\":\"包含读者契约、主角、世界规则、核心冲突和终局储备的完整文档\"}}。", bundle.project.title, bundle.project.genre, bundle.project.platform, bundle.project.target_words, bundle.project.tone, bundle.project.premise);
+            let prompt = format!("为长篇小说《{}》建立故事圣经。题材：{}；平台：{}；预计字数：{}；基调：{}；创意：{}。用户已从自由创作保存的核心文档：{}。这些文档是已确认的项目资料，必须读取并融入故事圣经。返回 JSON：{{\"markdown\":\"包含读者契约、主角、世界规则、核心冲突和终局储备的完整文档\"}}。", bundle.project.title, bundle.project.genre, bundle.project.platform, bundle.project.target_words, bundle.project.tone, bundle.project.premise, free_creation_documents);
             let response = request_json_with_skill(&settings, &skill_prompt, prompt).await.map_err(|error| error.to_string())?;
             let (markdown, tokens) = match response {
                 Some((value, _, tokens)) => {
@@ -1265,7 +1306,7 @@ pub async fn execute(state: State<'_, db::AppState>, project_id: String) -> Resu
         }
         "outline" => {
             let bible = bundle.artifacts.iter().find(|item| item.kind == "story_bible").map(|item| item.content.as_str()).unwrap_or("无");
-            let prompt = format!("根据故事圣经设计《{}》四阶段全书大纲，并给出前12章细纲。总章节数：{}。故事圣经：{}。返回 JSON：{{\"markdown\":\"全书大纲\",\"chapters\":[{{\"chapterNo\":1,\"title\":\"\",\"outline\":\"本章目标、关键选择、冲突、收益、钩子\"}}]}}。", bundle.project.title, bundle.project.total_chapters, bible.chars().take(6000).collect::<String>());
+            let prompt = format!("根据故事圣经设计《{}》四阶段全书大纲，并给出前12章细纲。总章节数：{}。故事圣经：{}。用户从自由创作保存的核心文档是已确认资料，必须体现在大纲与细纲中：{}。返回 JSON：{{\"markdown\":\"全书大纲\",\"chapters\":[{{\"chapterNo\":1,\"title\":\"\",\"outline\":\"本章目标、关键选择、冲突、收益、钩子\"}}]}}。", bundle.project.title, bundle.project.total_chapters, bible.chars().take(6000).collect::<String>(), free_creation_documents);
             let response = request_json_with_skill(&settings, &skill_prompt, prompt).await.map_err(|error| error.to_string())?;
             let (markdown, supplied, tokens) = match response {
                 Some((value, _, tokens)) => {
@@ -1388,6 +1429,46 @@ mod tests {
             api_key: "secret".into(),
             conversation_db_path: None,
         }
+    }
+
+    fn artifact(kind: &str, title: &str, content: &str) -> StoryArtifact {
+        StoryArtifact {
+            id: format!("artifact-{kind}"),
+            project_id: "project-test".into(),
+            kind: kind.into(),
+            title: title.into(),
+            content: content.into(),
+            version: 1,
+            locked: false,
+            created_at: "2026-08-11T00:00:00Z".into(),
+            updated_at: "2026-08-11T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn free_creation_documents_are_included_as_core_context() {
+        let artifacts = vec![
+            artifact("story_bible", "故事圣经", "原有设定"),
+            artifact("free_note_message-1", "新人物设定", "女主的真实身份是失踪的案件记录员。"),
+            artifact("free_import", "自由会话整理", "开篇必须发生在雨夜车站。"),
+            artifact("final_review", "终审报告", "这不是创作资料。"),
+        ];
+
+        let context = free_creation_document_context(&artifacts, 10_000);
+
+        assert!(context.contains("新人物设定"));
+        assert!(context.contains("女主的真实身份"));
+        assert!(context.contains("自由会话整理"));
+        assert!(context.contains("雨夜车站"));
+        assert!(!context.contains("原有设定"));
+        assert!(!context.contains("这不是创作资料"));
+    }
+
+    #[test]
+    fn free_creation_document_context_respects_character_budget() {
+        let artifacts = vec![artifact("free_note_message-1", "中文标题", &"设".repeat(100))];
+        let context = free_creation_document_context(&artifacts, 32);
+        assert_eq!(context.chars().count(), 32);
     }
 
     #[test]
