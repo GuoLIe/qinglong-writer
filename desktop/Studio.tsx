@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { api } from "./bridge";
 import type {
   BrowserSessionStatus, Chapter, ChapterRevision, ChapterAssistMessage, ChapterAssistResponse, CreateProjectInput, CreateScanJobInput, ModelConversation, ModelProfile,
   PremiseChatMessage, ProjectBundle, ProjectKind, SaveModelProfileInput, ScanBundle, ScanJob, SkillDefinition, SkillVersion,
-  StoryProject, TrashItem, UpdateChapterInput, FreeContextType, FreeMessage, FreeMode, FreeSession, FreeSessionBundle, WebLoginStatus,
+  StoryProject, TrashItem, UpdateChapterInput, FreeContextType, FreeMessage, FreeMode, FreeSession, FreeSessionBundle,
+  MediaProfile, SaveMediaProfileInput, VideoAsset, VideoProductionState, VideoScene,
 } from "./types";
 
 type Workspace = "project" | "free" | "scan" | "skills" | "trash" | "models" | "conversations";
-type ProjectView = "overview" | "chapters" | "memory" | "review";
+type ProjectView = "overview" | "chapters" | "memory" | "review" | "video";
 
 const stageNames: Record<string, string> = {
   setup: "故事圣经", outline: "全书架构", drafting: "逐章写作", review: "全书终审",
@@ -29,11 +31,11 @@ const shortGenreGroups = [
 ] as const;
 const initialScan: CreateScanJobInput = { platform: "qidian", rankType: "yuepiao", channel: "male", sampleLimit: 20, detailDepth: "list" };
 const initialProfile: SaveModelProfileInput = { name: "新模型档案", baseUrl: "https://api.openai.com/v1", model: "", providerName: "OpenAI 兼容服务", adapterMode: "openai", apiKey: "", isDefault: false, requestIntervalMs: 3000 };
+const initialMediaProfile: SaveMediaProfileInput = { name: "OpenAI 图像生成", capability: "image", providerName: "OpenAI 兼容媒体服务", adapterMode: "openai", baseUrl: "https://api.openai.com/v1", model: "gpt-image-1.5", size: "1024x1536", apiKey: "", isDefault: true };
 
 function wordLabel(value: number) { return value >= 10000 ? `${(value / 10000).toFixed(value % 10000 ? 1 : 0)} 万` : String(value); }
 function dateLabel(value: string | null) { return value ? new Date(value).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—"; }
 function errorText(error: unknown) { return error instanceof Error ? error.message : String(error || "操作失败"); }
-
 export function Studio() {
   const [workspace, setWorkspace] = useState<Workspace>("project");
   const [projectView, setProjectView] = useState<ProjectView>("overview");
@@ -72,9 +74,9 @@ export function Studio() {
   const [skillVersions, setSkillVersions] = useState<SkillVersion[]>([]);
   const [editingVersion, setEditingVersion] = useState<SkillVersion | null>(null);
   const [profiles, setProfiles] = useState<ModelProfile[]>([]);
+  const [modelTab, setModelTab] = useState<"writing" | "media">("writing");
+  const [mediaProfiles, setMediaProfiles] = useState<MediaProfile[]>([]);
   const [profileForm, setProfileForm] = useState<SaveModelProfileInput>(initialProfile);
-  const [webTokenStatus, setWebTokenStatus] = useState<WebLoginStatus | null>(null);
-  const [webTokenBusy, setWebTokenBusy] = useState(false);
   const [trash, setTrash] = useState<TrashItem[]>([]);
   const [conversations, setConversations] = useState<ModelConversation[]>([]);
   const [freeSessions, setFreeSessions] = useState<FreeSession[]>([]);
@@ -83,6 +85,16 @@ export function Studio() {
   const [freeBusy, setFreeBusy] = useState(false);
   const [freeConvertBusy, setFreeConvertBusy] = useState(false);
   const [freeDraftTitle, setFreeDraftTitle] = useState("未命名自由创作");
+  const [videoProduction, setVideoProduction] = useState<VideoProductionState | null>(null);
+  const [videoBusy, setVideoBusy] = useState(false);
+  const [videoActionKey, setVideoActionKey] = useState<string | null>(null);
+  const [mediaProfileForm, setMediaProfileForm] = useState<SaveMediaProfileInput>(initialMediaProfile);
+  const [mediaProfileBusy, setMediaProfileBusy] = useState(false);
+  const [videoPreview, setVideoPreview] = useState<{ title: string; url: string; mimeType: string; assetId: string } | null>(null);
+  const [pendingComposeSceneIds, setPendingComposeSceneIds] = useState<string[]>([]);
+  const activeProjectIdRef = useRef<string | null>(null);
+  const videoActionTokenRef = useRef(0);
+  const videoLoadTokenRef = useRef(0);
 
   const notify = (value: string) => { setMessage(value); window.setTimeout(() => setMessage(""), 4000); };
   const fail = (reason: unknown) => setError(errorText(reason));
@@ -101,12 +113,8 @@ export function Studio() {
   }, []);
 
   useEffect(() => {
-    if (!webTokenStatus || webTokenStatus.status !== "awaiting_login") return;
-    const timer = window.setInterval(() => {
-      void api.webLoginStatus().then(setWebTokenStatus).catch(fail);
-    }, 2500);
-    return () => window.clearInterval(timer);
-  }, [webTokenStatus?.profileId, webTokenStatus?.status]);
+    activeProjectIdRef.current = bundle?.project.id || null;
+  }, [bundle?.project.id]);
 
   useEffect(() => {
     const handleOfficialLink = (event: MouseEvent) => {
@@ -122,7 +130,11 @@ export function Studio() {
   }, []);
 
   const selectProject = async (projectId: string) => {
+    activeProjectIdRef.current = projectId;
+    videoActionTokenRef.current += 1;
+    videoLoadTokenRef.current += 1;
     setLoading(true); setError(""); setWorkspace("project"); setProjectView("overview");
+    setVideoProduction(null); setVideoPreview(null); setPendingComposeSceneIds([]); setVideoActionKey(null);
     try { setBundle(await api.getProject(projectId)); } catch (reason) { fail(reason); } finally { setLoading(false); }
   };
 
@@ -197,7 +209,10 @@ export function Studio() {
       else if (bundle && ["chapter", "artifact", "memory", "issue", "run"].includes(entityType)) setBundle(await api.getProject(bundle.project.id));
       if (workspace === "scan") await loadScans();
       if (workspace === "skills" && selectedSkill) await selectSkill(selectedSkill);
-      if (workspace === "models") setProfiles(await api.modelProfiles());
+      if (workspace === "models") {
+        setProfiles(await api.modelProfiles());
+        setMediaProfiles(await api.mediaProfiles());
+      }
     } catch (reason) { fail(reason); }
   };
 
@@ -366,6 +381,220 @@ export function Studio() {
       notify(`已从自由会话创建${label}项目：${result.project.title}`);
     } catch (reason) { fail(reason); } finally { setFreeConvertBusy(false); }
   };
+  const loadVideoProduction = async (projectId: string) => {
+    const token = ++videoLoadTokenRef.current;
+    setVideoBusy(true); setError("");
+    try {
+      const hasActiveRemoteJobs = videoProduction?.workbench.projectId === projectId
+        && videoProduction.jobs.some((job) => ["queued", "in_progress"].includes(job.status) && job.remoteJobId);
+      const result = hasActiveRemoteJobs ? await api.refreshVideoJobs(projectId) : await api.videoProduction(projectId);
+      if (token === videoLoadTokenRef.current && result.workbench.projectId === activeProjectIdRef.current) setVideoProduction(result);
+    } catch (reason) { if (token === videoLoadTokenRef.current) fail(reason); }
+    finally { if (token === videoLoadTokenRef.current) setVideoBusy(false); }
+  };
+  const openProjectView = async (view: ProjectView) => {
+    setProjectView(view);
+    if (view === "video" && bundle) {
+      await loadVideoProduction(bundle.project.id);
+    }
+  };
+  const runVideoAction = async (key: string, action: () => Promise<VideoProductionState>, success: string) => {
+    if (videoActionKey) return null;
+    const token = ++videoActionTokenRef.current;
+    setVideoActionKey(key); setError("");
+    try {
+      const result = await action();
+      if (token !== videoActionTokenRef.current || result.workbench.projectId !== activeProjectIdRef.current) return null;
+      setVideoProduction(result);
+      if (success) notify(success);
+      return result;
+    } catch (reason) {
+      if (token === videoActionTokenRef.current) fail(reason);
+      return null;
+    } finally {
+      if (token === videoActionTokenRef.current) setVideoActionKey(null);
+    }
+  };
+  const saveMediaProfile = async (event: FormEvent) => {
+    event.preventDefault();
+    if (mediaProfileBusy || videoActionKey) return;
+    setMediaProfileBusy(true); setError("");
+    try {
+      const saved = await api.saveMediaProfile(mediaProfileForm);
+      setMediaProfiles(await api.mediaProfiles());
+      if (bundle) {
+        const result = await api.videoProduction(bundle.project.id);
+        if (result.workbench.projectId === activeProjectIdRef.current) setVideoProduction(result);
+      }
+      setMediaProfileForm(saved.capability === "image" ? initialMediaProfile : { ...initialMediaProfile, name: "OpenAI 视频生成", capability: "video", model: "sora-2", size: "720x1280" });
+      notify(saved.hasApiKey ? "媒体模型已保存，API Key 已安全保留在系统凭据库" : "媒体模型已保存；生成前还需要补充 API Key");
+    } catch (reason) { fail(reason); }
+    finally { setMediaProfileBusy(false); }
+  };
+  const chooseMediaProfile = async (capability: "image" | "video", profileId: string) => {
+    if (!bundle || !videoProduction) return;
+    await runVideoAction("video-settings", () => api.saveVideoSettings(
+      bundle.project.id,
+      capability === "image" ? (profileId || null) : videoProduction.settings.imageProfileId,
+      capability === "video" ? (profileId || null) : videoProduction.settings.videoProfileId,
+    ), "视频模型选择已保存");
+  };
+  const openMediaModels = () => {
+    setModelTab("media");
+    void openWorkspace("models");
+  };
+  const editMediaProfile = (profile: MediaProfile) => {
+    setMediaProfileForm({
+      id: profile.id,
+      name: profile.name,
+      capability: profile.capability,
+      providerName: profile.providerName,
+      adapterMode: profile.adapterMode,
+      baseUrl: profile.baseUrl,
+      model: profile.model,
+      size: profile.size,
+      apiKey: "",
+      isDefault: profile.isDefault,
+    });
+  };
+  const deleteMediaProfile = async (profile: MediaProfile) => {
+    if (mediaProfileBusy || videoActionKey || !confirm(`删除媒体模型档案“${profile.name}”？已生成的素材会保留。`)) return;
+    setMediaProfileBusy(true); setError("");
+    try {
+      await api.deleteMediaProfile(profile.id);
+      setMediaProfiles(await api.mediaProfiles());
+      if (bundle) {
+        const result = await api.videoProduction(bundle.project.id);
+        if (result.workbench.projectId === activeProjectIdRef.current) setVideoProduction(result);
+      }
+      if (mediaProfileForm.id === profile.id) setMediaProfileForm(initialMediaProfile);
+      notify("媒体模型档案已删除");
+    } catch (reason) { fail(reason); }
+    finally { setMediaProfileBusy(false); }
+  };
+  const importCharacterReference = async (projectId: string, characterId: string, characterName: string) => {
+    if (videoActionKey) return;
+    const token = ++videoActionTokenRef.current;
+    setVideoActionKey(`import-${characterId}`); setError("");
+    try {
+      const result = await api.importCharacterReference(projectId, characterId);
+      if (!result || token !== videoActionTokenRef.current || result.workbench.projectId !== activeProjectIdRef.current) return;
+      setVideoProduction(result);
+      notify(`“${characterName}”参考图已导入`);
+    } catch (reason) { if (token === videoActionTokenRef.current) fail(reason); }
+    finally { if (token === videoActionTokenRef.current) setVideoActionKey(null); }
+  };
+  const previewVideoAsset = async (asset: VideoAsset, title: string) => {
+    if (videoActionKey) return;
+    const token = ++videoActionTokenRef.current;
+    setVideoActionKey(`preview-${asset.id}`); setError("");
+    try {
+      const url = convertFileSrc(await api.videoAssetPreviewPath(asset.id));
+      if (token === videoActionTokenRef.current && asset.projectId === activeProjectIdRef.current) setVideoPreview({ title, url, mimeType: asset.mimeType, assetId: asset.id });
+    } catch (reason) { if (token === videoActionTokenRef.current) fail(reason); }
+    finally { if (token === videoActionTokenRef.current) setVideoActionKey(null); }
+  };
+  const exportVideoAsset = async (asset: VideoAsset) => {
+    if (videoActionKey) return;
+    const token = ++videoActionTokenRef.current;
+    setVideoActionKey(`export-${asset.id}`); setError("");
+    try {
+      const path = await api.exportVideoAsset(asset.id);
+      if (token === videoActionTokenRef.current && path) notify(`素材已导出到 ${path}`);
+    } catch (reason) { if (token === videoActionTokenRef.current) fail(reason); }
+    finally { if (token === videoActionTokenRef.current) setVideoActionKey(null); }
+  };
+  const runScenePipeline = async (scene: VideoScene) => {
+    if (!bundle || !videoProduction || videoActionKey) return;
+    const projectId = bundle.project.id;
+    const imageProfileId = videoProduction.settings.imageProfileId;
+    const videoProfileId = videoProduction.settings.videoProfileId;
+    if (!imageProfileId || !videoProfileId) { setError("请先选择图像模型和视频模型"); return; }
+    if (!confirm(`将为“第 ${scene.chapterNo} 章 · ${scene.title}”自动生成缺失的人物定妆图、分镜图和镜头视频。\n这会调用外部模型并产生费用，是否继续？`)) return;
+    const token = ++videoActionTokenRef.current;
+    setVideoActionKey(`pipeline-${scene.id}`); setError("");
+    try {
+      let current = videoProduction;
+      const stillCurrent = () => token === videoActionTokenRef.current && activeProjectIdRef.current === projectId;
+      const assetFor = (state: VideoProductionState, type: VideoAsset["assetType"], entityId: string) => state.assets.find((asset) => asset.assetType === type && asset.entityId === entityId);
+      const consistencyKeys = new Set(scene.shots.flatMap((shot) => shot.consistencyKeys));
+      const sceneCharacters = current.workbench.characters.filter((character) => consistencyKeys.has(character.consistencyKey));
+      for (const character of sceneCharacters) {
+        const asset = assetFor(current, "character_reference", character.id);
+        if (!(asset?.status === "complete" && asset.hasFile)) {
+          if (asset && ["queued", "in_progress"].includes(asset.status)) throw new Error(`人物“${character.name}”已有任务正在进行，请稍后重试`);
+          current = await api.generateCharacterReference(projectId, character.id, imageProfileId);
+          if (!stillCurrent()) return;
+          setVideoProduction(current);
+        }
+      }
+      for (const shot of scene.shots) {
+        const asset = assetFor(current, "storyboard_image", shot.id);
+        if (!(asset?.status === "complete" && asset.hasFile)) {
+          if (asset && ["queued", "in_progress"].includes(asset.status)) throw new Error(`镜头 ${shot.index} 的分镜任务正在进行，请稍后重试`);
+          current = await api.generateStoryboardImage(projectId, shot.id, imageProfileId);
+          if (!stillCurrent()) return;
+          setVideoProduction(current);
+        }
+      }
+      for (const shot of scene.shots) {
+        const asset = assetFor(current, "shot_video", shot.id);
+        if (!(asset?.status === "complete" && asset.hasFile)) {
+          if (asset && ["queued", "in_progress"].includes(asset.status)) continue;
+          current = await api.startShotVideo(projectId, shot.id, videoProfileId);
+          if (!stillCurrent()) return;
+          setVideoProduction(current);
+        }
+      }
+      if (!stillCurrent()) return;
+      setPendingComposeSceneIds((items) => items.includes(scene.id) ? items : [...items, scene.id]);
+      notify("本场素材任务已提交；完成后青龙会自动合成场景视频");
+    } catch (reason) { if (token === videoActionTokenRef.current) fail(reason); }
+    finally { if (token === videoActionTokenRef.current) setVideoActionKey(null); }
+  };
+  const hasActiveVideoJobs = Boolean(videoProduction?.jobs.some((job) => ["queued", "in_progress"].includes(job.status)));
+  useEffect(() => {
+    const projectId = bundle?.project.id;
+    if (projectView !== "video" || !projectId || !hasActiveVideoJobs) return;
+    let cancelled = false;
+    let timer: number | undefined;
+    let failures = 0;
+    const schedule = (delay: number) => {
+      if (!cancelled) timer = window.setTimeout(() => void poll(), delay);
+    };
+    const poll = async () => {
+      try {
+        const result = await api.refreshVideoJobs(projectId);
+        if (cancelled || result.workbench.projectId !== activeProjectIdRef.current) return;
+        setVideoProduction(result);
+        failures = 0;
+        if (result.jobs.some((job) => ["queued", "in_progress"].includes(job.status))) schedule(5000);
+      } catch (reason) {
+        if (cancelled) return;
+        failures += 1;
+        setError(errorText(reason));
+        schedule(Math.min(30000, 5000 * (2 ** Math.min(failures, 3))));
+      }
+    };
+    schedule(1500);
+    return () => { cancelled = true; if (timer !== undefined) window.clearTimeout(timer); };
+  }, [projectView, bundle?.project.id, hasActiveVideoJobs]);
+  useEffect(() => {
+    if (!bundle || !videoProduction || videoActionKey || pendingComposeSceneIds.length === 0) return;
+    const readySceneId = pendingComposeSceneIds.find((sceneId) => {
+      const scene = videoProduction.workbench.scenes.find((item) => item.id === sceneId);
+      return Boolean(scene?.shots.length) && scene!.shots.every((shot) => videoProduction.assets.some((asset) => asset.assetType === "shot_video" && asset.entityId === shot.id && asset.status === "complete" && asset.hasFile));
+    });
+    if (!readySceneId) return;
+    setPendingComposeSceneIds((items) => items.filter((id) => id !== readySceneId));
+    const token = ++videoActionTokenRef.current;
+    const projectId = bundle.project.id;
+    setVideoActionKey(`compose-${readySceneId}`);
+    void api.composeSceneVideo(projectId, readySceneId)
+      .then((result) => { if (token === videoActionTokenRef.current && result.workbench.projectId === activeProjectIdRef.current) { setVideoProduction(result); notify("本场镜头已自动合成为 MP4"); } })
+      .catch((reason) => { if (token === videoActionTokenRef.current) fail(reason); })
+      .finally(() => { if (token === videoActionTokenRef.current) setVideoActionKey(null); });
+  }, [bundle?.project.id, videoProduction, videoActionKey, pendingComposeSceneIds.join("|")]);
   const openWorkspace = async (next: Workspace) => {
     setWorkspace(next); setError("");
     try {
@@ -373,7 +602,9 @@ export function Studio() {
       if (next === "skills") { const [items, modelItems] = await Promise.all([api.skills(), api.modelProfiles()]); setSkills(items); setProfiles(modelItems); if (items[0] && !selectedSkill) await selectSkill(items[0], items); }
       if (next === "trash") setTrash(await api.trash());
       if (next === "models") {
-        setProfiles(await api.modelProfiles());
+        const [modelItems, mediaItems] = await Promise.all([api.modelProfiles(), api.mediaProfiles()]);
+        setProfiles(modelItems);
+        setMediaProfiles(mediaItems);
       }
       if (next === "conversations") setConversations(await api.conversations());
       if (next === "free") {
@@ -425,76 +656,7 @@ export function Studio() {
   };
 
   const saveProfile = async (event: FormEvent) => {
-    event.preventDefault(); setBusy(true);
-    const previousProfile = profileForm.id ? profiles.find((profile) => profile.id === profileForm.id) : undefined;
-    const suppliedApiKey = Boolean(profileForm.apiKey?.trim());
-    const adapterChanged = Boolean(previousProfile && previousProfile.adapterMode !== profileForm.adapterMode);
-    try {
-      const saved = await api.saveModelProfile(profileForm);
-      setProfiles(await api.modelProfiles()); setProfileForm(initialProfile);
-      if (adapterChanged && !suppliedApiKey) notify("模型档案已保存；连接方式已切换，旧服务凭据已安全清除。");
-      else if (suppliedApiKey) notify("模型档案已保存，访问令牌已写入 Windows 凭据库。");
-      else if (profileForm.isDefault && !saved.isDefault) notify("模型档案已保存；绑定有效凭据前不会设为默认模型。");
-      else if (saved.hasApiKey) notify("模型档案已保存；当前连接方式的原有访问令牌保持不变。");
-      else notify("模型档案已保存，尚未绑定访问令牌。");
-    } catch (reason) { fail(reason); } finally { setBusy(false); }
-  };
-
-  const beginWebTokenLogin = async () => {
-    if (profileForm.adapterMode === "openai") return;
-    setWebTokenBusy(true); setError("");
-    try {
-      const requestedDefault = profileForm.isDefault;
-      const existingProfile = profileForm.id ? profiles.find((profile) => profile.id === profileForm.id) : undefined;
-      const preserveExistingDefault = Boolean(
-        requestedDefault && existingProfile?.isDefault && existingProfile.hasApiKey
-          && existingProfile.adapterMode === profileForm.adapterMode,
-      );
-      const saved = await api.saveModelProfile({ ...profileForm, apiKey: "", isDefault: preserveExistingDefault });
-      setProfiles(await api.modelProfiles());
-      setProfileForm({ id: saved.id, name: saved.name, baseUrl: saved.baseUrl, model: saved.model, providerName: saved.providerName, adapterMode: saved.adapterMode, apiKey: "", isDefault: requestedDefault, requestIntervalMs: saved.requestIntervalMs });
-      setWebTokenStatus(await api.startWebLogin(saved.id));
-      notify("已打开隔离浏览器，请在其中自行登录并发送一条测试消息。");
-    } catch (reason) { fail(reason); } finally { setWebTokenBusy(false); }
-  };
-
-  const refreshWebTokenLogin = async () => {
-    if (!webTokenStatus) return;
-    setWebTokenBusy(true);
-    try { setWebTokenStatus(await api.webLoginStatus()); } catch (reason) { fail(reason); } finally { setWebTokenBusy(false); }
-  };
-
-  const cancelWebTokenLogin = async () => {
-    if (!webTokenStatus) return;
-    setWebTokenBusy(true);
-    try { setWebTokenStatus(await api.cancelWebLogin()); notify("已取消本次网页登录绑定，未保存任何令牌。"); } catch (reason) { fail(reason); } finally { setWebTokenBusy(false); }
-  };
-
-  const confirmWebTokenLogin = async () => {
-    if (!webTokenStatus?.tokenReady) return;
-    setWebTokenBusy(true); setError("");
-    try {
-      const profileId = webTokenStatus.profileId;
-      const activateRequestedDefault = profileForm.id === profileId && profileForm.isDefault;
-      await api.confirmWebLoginToken(profileId);
-      setWebTokenStatus(null);
-      if (activateRequestedDefault) {
-        try {
-          await api.saveModelProfile({ ...profileForm, id: profileId, apiKey: "", isDefault: true });
-        } catch (reason) {
-          void api.modelProfiles().then(setProfiles).catch(() => undefined);
-          setError(`令牌已安全保存，但设置默认模型失败：${errorText(reason)}`);
-          return;
-        }
-      }
-      const refreshedProfiles = await api.modelProfiles();
-      setProfiles(refreshedProfiles);
-      const refreshedProfile = refreshedProfiles.find((profile) => profile.id === profileId);
-      if (refreshedProfile) {
-        setProfileForm((current) => current.id === profileId ? { ...current, isDefault: refreshedProfile.isDefault } : current);
-      }
-      notify(`已确认绑定并保存到 Windows 凭据库${activateRequestedDefault ? "，并设为默认模型" : ""}；令牌不会显示或写入本地 SQLite。`);
-    } catch (reason) { fail(reason); } finally { setWebTokenBusy(false); }
+    event.preventDefault(); setBusy(true); try { await api.saveModelProfile(profileForm); setProfiles(await api.modelProfiles()); setProfileForm(initialProfile); notify(["deepseek_web", "zhipu_web"].includes(profileForm.adapterMode) ? `${profileForm.adapterMode === "zhipu_web" ? "智谱清言" : "DeepSeek"} 网页反代档案已保存，Bearer 令牌已写入 Windows 凭据库` : "模型档案和调用间隔已保存，访问令牌已写入 Windows 凭据库"); } catch (reason) { fail(reason); } finally { setBusy(false); }
   };
 
   const completedWords = useMemo(() => bundle?.chapters.reduce((sum, item) => sum + item.wordCount, 0) || 0, [bundle]);
@@ -558,18 +720,129 @@ export function Studio() {
       {session && <aside className="free-context-panel"><div className="free-panel-head"><b>创作控制</b><span>实时保存</span></div><label>创作模式<select value={session.mode} onChange={(event) => void updateFree({ mode: event.target.value as FreeMode })}><option value="inspiration">灵感陪练</option><option value="editor">编辑诊断</option><option value="structure">结构推演</option></select></label><label>模型档案<select value={session.modelProfileId || ""} onChange={(event) => void updateFree({ modelProfileId: event.target.value || null })}><option value="">默认模型</option>{profiles.map((profile) => <option value={profile.id} key={profile.id}>{profile.name}{profile.isDefault ? "（默认）" : ""}</option>)}</select></label><label>上下文<select value={session.contextType} onChange={(event) => void updateFree({ contextType: event.target.value as FreeContextType })}><option value="none">不绑定项目</option><option value="project">当前项目资料</option><option value="story_bible">故事圣经</option><option value="master_outline">全书大纲</option><option value="latest_chapter">最近章节</option><option value="custom">自定义资料</option></select></label>{session.contextType !== "none" && <label>绑定项目<select value={session.projectId || ""} onChange={(event) => void updateFree({ projectId: event.target.value || null })}><option value="">请选择项目</option>{projects.map((project) => <option value={project.id} key={project.id}>{project.title}</option>)}</select></label>}{session.contextType === "custom" && <label>自定义资料<textarea rows={8} value={session.customContext} onChange={(event) => setFreeBundle((current) => current ? { ...current, session: { ...current.session, customContext: event.target.value } } : current)} onBlur={() => void updateFree({ customContext: session.customContext })} placeholder="粘贴人物卡、设定或参考资料" /></label>}<label className="check"><input type="checkbox" checked={session.pinned} onChange={(event) => void updateFree({ pinned: event.target.checked })}/>置顶会话</label><div className="free-context-note">提示：上下文只会作为本次会话的创作参考，不会自动覆盖项目原文。AI 回复可以手动保存为核心文档。</div></aside>}</div></>;
   }
 
+  function renderVideoWorkbench(project: StoryProject, unit: string) {
+    const workbench = videoProduction?.workbench;
+    const assetFor = (assetType: VideoAsset["assetType"], entityId: string) => videoProduction?.assets.find((asset) => asset.assetType === assetType && asset.entityId === entityId);
+    const imageProfiles = videoProduction?.profiles.filter((profile) => profile.capability === "image") || [];
+    const videoProfiles = videoProduction?.profiles.filter((profile) => profile.capability === "video") || [];
+    const imageProfileId = videoProduction?.settings.imageProfileId || "";
+    const videoProfileId = videoProduction?.settings.videoProfileId || "";
+    const imageProfileReady = Boolean(imageProfiles.find((profile) => profile.id === imageProfileId)?.hasApiKey);
+    const videoProfileReady = Boolean(videoProfiles.find((profile) => profile.id === videoProfileId)?.hasApiKey);
+    const readyScenes = workbench?.scenes.filter((scene) => scene.status === "ready" && scene.shots.length > 0) || [];
+    const allShots = readyScenes.flatMap((scene) => scene.shots);
+    const assetComplete = (asset?: VideoAsset) => asset?.status === "complete" && asset.hasFile;
+    const storyboardsReady = allShots.length > 0 && allShots.every((shot) => assetComplete(assetFor("storyboard_image", shot.id)));
+    const clipsReady = allShots.length > 0 && allShots.every((shot) => assetComplete(assetFor("shot_video", shot.id)));
+    const sceneVideosReady = readyScenes.length > 0 && readyScenes.every((scene) => assetComplete(assetFor("scene_video", scene.id)));
+    const projectVideo = assetFor("project_video", project.id);
+    const statusLabel = (asset?: VideoAsset) => !asset ? "未生成" : asset.status === "complete" ? (asset.hasFile ? "已完成" : "文件缺失") : asset.status === "stale" ? "需更新" : asset.status === "failed" ? "失败" : asset.status === "queued" ? "排队中" : `生成中 ${asset.progress || 0}%`;
+    return <section className="video-workbench">
+      <div className="video-workbench-head">
+        <div><span className="eyebrow">QINGLONG NATIVE VIDEO</span><h2>内置视频工坊</h2><p>人物定妆、分镜图、图生视频、任务追踪和 MP4 合成都在青龙中完成，不需要安装或启动 Toonflow。</p></div>
+        <div><span className={`status-pill ${assetComplete(projectVideo) ? "complete" : ""}`}>{assetComplete(projectVideo) ? "成片完成" : workbench?.ready ? "可生产" : "准备中"}</span><button className="ghost" disabled={videoBusy || Boolean(videoActionKey)} onClick={() => void loadVideoProduction(project.id)}>刷新</button><button className="primary accent" disabled={Boolean(videoActionKey) || !sceneVideosReady || !videoProduction?.renderEngine.available} onClick={() => void runVideoAction("compose-project", () => api.composeProjectVideo(project.id), "整部视频已合成为 MP4")}>{videoActionKey === "compose-project" ? "合成中…" : "合成已完成章节"}</button>{assetComplete(projectVideo) && <><button className="ghost" onClick={() => void previewVideoAsset(projectVideo!, `${project.title} · 成片`)}>预览成片</button><button className="ghost" onClick={() => void exportVideoAsset(projectVideo!)}>导出 MP4</button></>}</div>
+      </div>
+      <div className="video-license-note"><b>青龙原生工作流</b><span>系统不会执行 Toonflow 的供应商脚本，也不会连接 Toonflow 服务。生成仍会调用你在下方配置的图片/视频 API，并可能产生供应商费用；密钥只保存到系统凭据库。</span></div>
+      <div className="video-pipeline-steps"><span className={workbench?.ready ? "done" : ""}>1 内容准备</span><i>→</i><span className={videoProduction?.characterReferencesReady ? "done" : ""}>2 人物定妆</span><i>→</i><span className={storyboardsReady ? "done" : ""}>3 分镜图</span><i>→</i><span className={clipsReady ? "done" : ""}>4 动态镜头</span><i>→</i><span className={assetComplete(projectVideo) ? "done" : ""}>5 合成成片</span></div>
+      <section className="video-provider-panel">
+        <div className="section-title"><div><span className="eyebrow">MEDIA PROVIDERS</span><h3>项目媒体模型</h3></div><p>媒体模型统一在“模型档案 → 媒体模型”Tab 管理；这里仅选择当前项目使用的档案。</p></div>
+        <div className="video-provider-layout">
+          <div className="video-provider-selectors">
+            <label>项目图像模型<select disabled={Boolean(videoActionKey)} value={imageProfileId} onChange={(event) => void chooseMediaProfile("image", event.target.value)}><option value="">请选择图像模型</option>{imageProfiles.map((profile) => <option value={profile.id} key={profile.id}>{profile.name} · {profile.model}{profile.hasApiKey ? "" : "（缺少 Key）"}</option>)}</select></label>
+            <label>项目视频模型<select disabled={Boolean(videoActionKey)} value={videoProfileId} onChange={(event) => void chooseMediaProfile("video", event.target.value)}><option value="">请选择视频模型</option>{videoProfiles.map((profile) => <option value={profile.id} key={profile.id}>{profile.name} · {profile.model}{profile.hasApiKey ? "" : "（缺少 Key）"}</option>)}</select></label>
+            {((imageProfileId && !imageProfileReady) || (videoProfileId && !videoProfileReady)) && <div className="video-profile-warning">所选档案缺少 API Key。请到模型档案的媒体模型 Tab 补充 Key。</div>}
+            {videoProfiles.find((profile) => profile.id === videoProfileId)?.model.toLowerCase().startsWith("sora-2") && <div className="video-profile-warning">OpenAI 已公告 Videos API 与 Sora 2 将于 2026-09-24 停止服务。到期前请在本页改配仍提供相同契约的媒体服务和模型，并先做单镜头验证。</div>}
+            <div className={`render-engine-state ${videoProduction?.renderEngine.available ? "ready" : ""}`}><b>{videoProduction?.renderEngine.available ? "合成引擎可用" : "合成引擎未就绪"}</b><span>{videoProduction?.renderEngine.message || "正在检测 FFmpeg…"}</span></div>
+          </div>
+           <div className="video-provider-manage-card"><b>统一管理媒体模型</b><p>新增、编辑、删除媒体档案及保存 API Key 都在同一个管理页面完成。</p><button className="primary" type="button" disabled={Boolean(videoActionKey)} onClick={openMediaModels}>打开模型档案 · 媒体模型</button></div>
+        </div>
+      </section>
+      {videoBusy && !workbench ? <div className="muted-card">正在整理人物一致性卡、场景、分镜和本地素材状态…</div> : workbench && <>
+        <section className="stats-row video-stats"><article><span>一致性人物卡</span><strong>{workbench.stats.characters}</strong></article><article><span>场景</span><strong>{workbench.stats.scenes}</strong></article><article><span>分镜</span><strong>{workbench.stats.storyboards}</strong></article><article><span>运行中任务</span><strong>{workbench.stats.tasks}</strong></article></section>
+        <div className="video-meta-strip"><span>画幅 <b>{workbench.aspectRatio}</b></span><span>可生产章节 <b>{readyScenes.length} / {workbench.stats.totalChapters}</b></span><span>人物参考图 <b>{videoProduction?.assets.filter((asset) => asset.assetType === "character_reference" && assetComplete(asset)).length || 0}</b></span><span>镜头视频 <b>{videoProduction?.assets.filter((asset) => asset.assetType === "shot_video" && assetComplete(asset) && allShots.some((shot) => shot.id === asset.entityId)).length || 0} / {allShots.length}</b></span></div>
+        {workbench.warnings.length > 0 && <div className="video-warnings"><b>生成前建议处理</b><ul>{workbench.warnings.map((warning, index) => <li key={`${warning}-${index}`}>{warning}</li>)}</ul></div>}
+        <div className="video-data-grid">
+          <section className="video-data-panel">
+            <div className="section-title"><div><span className="eyebrow">CHARACTER CONSISTENCY</span><h3>人物定妆库</h3></div><p>同一参考图会自动传给所有相关分镜，分镜图再作为视频首帧，形成两层一致性约束。</p></div>
+            <div className="video-character-list">{workbench.characters.map((character) => {
+              const reference = assetFor("character_reference", character.id);
+              const referenceActive = ["queued", "in_progress"].includes(reference?.status || "");
+              const referenceComplete = assetComplete(reference);
+              return <article key={character.id}>
+                <header><b>{character.name}</b><span className={referenceComplete ? "locked" : ""}>{referenceComplete ? "定妆已锁定" : reference?.status === "stale" ? "定妆需更新" : character.locked ? "可定妆" : "待确认"}</span></header>
+                <p>{character.description || "尚未提取到明确人物描述"}</p>
+                {character.aliases.length > 0 && <small className="video-aliases">别名：{character.aliases.join("、")}</small>}
+                {character.conflicts.length > 0 && <div className="video-character-conflict">可能冲突：{character.conflicts.join("、")}</div>}
+                <footer><code>{character.consistencyKey}</code><small>{statusLabel(reference)} · 权重 {character.importance}</small></footer>
+                {reference?.error && <div className="video-asset-error">{reference.error}</div>}
+                <div className="video-asset-actions">
+                  <button className="ghost" disabled={!character.locked || !imageProfileReady || referenceActive || hasActiveVideoJobs || Boolean(videoActionKey)} onClick={() => void runVideoAction(`character-${character.id}`, () => api.generateCharacterReference(project.id, character.id, imageProfileId), `“${character.name}”定妆图已生成`)}>{referenceActive ? statusLabel(reference) : videoActionKey === `character-${character.id}` ? "生成中…" : referenceComplete || reference?.status === "stale" ? "重新生成" : "生成定妆图"}</button>
+                  <button className="ghost" disabled={referenceActive || hasActiveVideoJobs || Boolean(videoActionKey)} onClick={() => void importCharacterReference(project.id, character.id, character.name)}>导入参考图</button>
+                  {referenceComplete && <><button className="text-button" disabled={Boolean(videoActionKey)} onClick={() => void previewVideoAsset(reference!, `${character.name} · 定妆图`)}>预览</button><button className="text-button" disabled={Boolean(videoActionKey)} onClick={() => void exportVideoAsset(reference!)}>导出</button></>}
+                </div>
+              </article>;
+            })}{!workbench.characters.length && <div className="muted-card">故事记忆中还没有人物资料。先完成章节并重新分析，才能建立长篇人物定妆库。</div>}</div>
+          </section>
+          <section className="video-data-panel video-scenes-panel">
+            <div className="section-title"><div><span className="eyebrow">SHOT PRODUCTION</span><h3>分镜与动态镜头</h3></div><p>可逐镜头确认，也可一键生成单场缺失素材；每次批量操作前都会提示费用。</p></div>
+            <div className="video-scene-list">{workbench.scenes.map((scene) => {
+              const sceneAsset = assetFor("scene_video", scene.id);
+              const sceneClipsReady = scene.shots.length > 0 && scene.shots.every((shot) => assetComplete(assetFor("shot_video", shot.id)));
+              return <article className="video-production-scene" key={scene.id}>
+                <div className="video-scene-head">
+                  <span className={`status-pill ${scene.status === "ready" ? "complete" : ""}`}>{scene.status === "ready" ? "可生成" : "草稿"}</span>
+                  <div><h4>第 {scene.chapterNo} {unit} · {scene.title}</h4><p>{scene.summary}</p><small>{scene.characters.length ? `人物：${scene.characters.join("、")}` : "无明确人物"} · {scene.shotCount} 个分镜</small></div>
+                  <div className="video-scene-actions">
+                    <button className="primary" disabled={scene.status !== "ready" || !imageProfileReady || !videoProfileReady || hasActiveVideoJobs || Boolean(videoActionKey)} onClick={() => void runScenePipeline(scene)}>{videoActionKey === `pipeline-${scene.id}` ? "自动生产中…" : hasActiveVideoJobs ? "等待当前任务" : "一键生成本场"}</button>
+                    <button className="ghost" disabled={!sceneClipsReady || !videoProduction?.renderEngine.available || Boolean(videoActionKey)} onClick={() => void runVideoAction(`compose-${scene.id}`, () => api.composeSceneVideo(project.id, scene.id), `第 ${scene.chapterNo} ${unit}已合成 MP4`)}>{videoActionKey === `compose-${scene.id}` ? "合成中…" : assetComplete(sceneAsset) || sceneAsset?.status === "stale" ? "重新合成" : "合成本场"}</button>
+                    {assetComplete(sceneAsset) && <><button className="text-button" disabled={Boolean(videoActionKey)} onClick={() => void previewVideoAsset(sceneAsset!, `第 ${scene.chapterNo} ${unit} · ${scene.title}`)}>预览</button><button className="text-button" disabled={Boolean(videoActionKey)} onClick={() => void exportVideoAsset(sceneAsset!)}>导出</button></>}
+                  </div>
+                </div>
+                <div className="video-production-shots">{scene.shots.map((shot) => {
+                  const storyboard = assetFor("storyboard_image", shot.id);
+                  const clip = assetFor("shot_video", shot.id);
+                  const storyboardActive = ["queued", "in_progress"].includes(storyboard?.status || "");
+                  const clipActive = ["queued", "in_progress"].includes(clip?.status || "");
+                  const refsReady = shot.consistencyKeys.every((key) => {
+                    const character = workbench.characters.find((item) => item.consistencyKey === key);
+                    return Boolean(character && assetComplete(assetFor("character_reference", character.id)));
+                  });
+                  return <div className="video-production-shot" key={shot.id}>
+                    <div className="video-shot-copy"><b>镜头 {shot.index}</b><span>{shot.camera} · {shot.durationSeconds}s</span><p>{shot.summary}</p><small>{shot.characters.length ? `人物：${shot.characters.join("、")}` : "环境镜头"}</small></div>
+                    <div className="video-shot-stage">
+                      <span className={assetComplete(storyboard) ? "complete" : storyboard?.status === "failed" ? "failed" : ""}>分镜图 · {statusLabel(storyboard)}</span>
+                      <div><button disabled={!imageProfileReady || !refsReady || scene.status !== "ready" || storyboardActive || clipActive || Boolean(videoActionKey)} onClick={() => void runVideoAction(`storyboard-${shot.id}`, () => api.generateStoryboardImage(project.id, shot.id, imageProfileId), `镜头 ${shot.index} 分镜图已生成`)}>{storyboardActive ? statusLabel(storyboard) : videoActionKey === `storyboard-${shot.id}` ? "生成中…" : assetComplete(storyboard) || storyboard?.status === "stale" ? "重绘" : "生成"}</button>{assetComplete(storyboard) && <button disabled={Boolean(videoActionKey)} onClick={() => void previewVideoAsset(storyboard!, `镜头 ${shot.index} · 分镜图`)}>预览</button>}</div>
+                      {!refsReady && shot.consistencyKeys.length > 0 && <small>需先完成相关人物定妆</small>}{storyboard?.error && <small className="error-copy">{storyboard.error}</small>}
+                    </div>
+                    <div className="video-shot-stage">
+                      <span className={assetComplete(clip) ? "complete" : clip?.status === "failed" ? "failed" : ""}>镜头视频 · {statusLabel(clip)}</span>
+                      <div><button disabled={!videoProfileReady || !assetComplete(storyboard) || scene.status !== "ready" || clipActive || Boolean(videoActionKey)} onClick={() => void runVideoAction(`clip-${shot.id}`, () => api.startShotVideo(project.id, shot.id, videoProfileId), `镜头 ${shot.index} 视频任务已提交`)}>{clipActive ? statusLabel(clip) : videoActionKey === `clip-${shot.id}` ? "提交中…" : assetComplete(clip) || clip?.status === "stale" ? "重做" : "生成"}</button>{assetComplete(clip) && <><button disabled={Boolean(videoActionKey)} onClick={() => void previewVideoAsset(clip!, `镜头 ${shot.index} · 视频`)}>预览</button><button disabled={Boolean(videoActionKey)} onClick={() => void exportVideoAsset(clip!)}>导出</button></>}</div>
+                      {clip?.error && <small className="error-copy">{clip.error}</small>}
+                    </div>
+                  </div>;
+                })}</div>
+              </article>;
+            })}{!workbench.scenes.length && <div className="muted-card">完成正文后会按章节形成可生产的场景和分镜。</div>}</div>
+          </section>
+        </div>
+        <section className="video-jobs-panel"><div className="section-title"><div><span className="eyebrow">TASK LEDGER</span><h3>生成任务</h3></div><p>视频任务由青龙后台持续查询并及时下载；关闭应用后再次启动也会自动恢复。</p></div><div className="video-job-list">{videoProduction?.jobs.slice(0, 12).map((job) => <article key={job.id}><i className={job.status}></i><span><b>{job.jobType === "character_image" ? "人物定妆" : job.jobType === "storyboard_image" ? "分镜图" : job.jobType === "shot_video" ? "镜头视频" : job.jobType === "compose" ? "视频合成" : job.jobType}</b><small>{job.status === "complete" ? "完成" : job.status === "submission_unknown" ? job.error || "供应商是否受理尚未确认" : job.status === "failed" ? job.error || "失败" : job.status === "cancelled" ? job.error || "已停止跟踪" : `${job.status === "queued" ? "排队" : "处理中"} · ${job.progress}%`}</small></span><time>{dateLabel(job.createdAt)}</time>{job.jobType === "shot_video" && ["queued", "in_progress", "submission_unknown"].includes(job.status) && <button className="danger-ghost" disabled={Boolean(videoActionKey)} onClick={() => { if (!window.confirm("停止后青龙将不再查询此任务，但供应商端任务可能仍会继续并产生费用。确定停止本地跟踪吗？")) return; void runVideoAction(`abandon-${job.id}`, () => api.abandonVideoJob(project.id, job.id), "已停止跟踪该视频任务"); }}>停止跟踪</button>}</article>)}{!videoProduction?.jobs.length && <div className="muted-card">还没有生成任务。</div>}</div></section>
+      </>}
+      {videoPreview && <div className="video-preview-backdrop" onClick={() => setVideoPreview(null)}><article className="video-preview-dialog" onClick={(event) => event.stopPropagation()}><header><div><span className="eyebrow">MEDIA PREVIEW</span><h3>{videoPreview.title}</h3></div><button className="ghost" onClick={() => setVideoPreview(null)}>关闭</button></header>{videoPreview.mimeType.startsWith("video/") ? <video src={videoPreview.url} controls autoPlay playsInline/> : <img src={videoPreview.url} alt={videoPreview.title}/>}<footer><button className="primary" onClick={() => { const asset = videoProduction?.assets.find((item) => item.id === videoPreview.assetId); if (asset) void exportVideoAsset(asset); }}>导出素材</button></footer></article></div>}
+    </section>;
+  }
+
   function renderProject() {
     if (!bundle) return <div className="empty-state"><h2>建立你的第一部小说</h2><p>选择左侧“新建长篇”或“新建短篇”开始。</p></div>;
     const project = bundle.project; const unit = project.kind === "short" ? "节" : "章";
     return <><header className="topbar"><div><span className="eyebrow">{project.kind === "short" ? "SHORT STORY" : "LONG STORY"} · {project.platform}</span><h1>{project.title}</h1><p>{project.genre} · {stageNames[project.stage]} · {bundle.engine.provider}</p></div><div className="top-actions"><button className="ghost" onClick={() => void api.exportNovel(project.id).then((path) => path && notify(`已导出到 ${path}`)).catch(fail)}>导出正文</button><button className="danger-ghost" onClick={() => void removeEntity("project", project.id, project.title)}>删除项目</button><button className="primary" disabled={busy || project.stage === "finished"} onClick={() => autoRun ? setAutoRun(false) : setAutoRun(true)}>{autoRun ? "停止连续生成" : "连续生成"}</button><button className="primary accent" disabled={busy || project.stage === "finished"} onClick={() => void generate()}>{busy ? "生成中…" : "生成下一步"}</button></div></header>
-      <div className="subnav">{(["overview", "chapters", "memory", "review"] as ProjectView[]).map((id) => <button key={id} className={projectView === id ? "active" : ""} onClick={() => setProjectView(id)}>{id === "overview" ? "创作总览" : id === "chapters" ? `${unit}工坊` : id === "memory" ? "故事记忆" : "质量审稿"}</button>)}</div>
+      <div className="subnav">{(["overview", "chapters", "memory", "review", "video"] as ProjectView[]).map((id) => <button key={id} className={projectView === id ? "active" : ""} onClick={() => void openProjectView(id)}>{id === "overview" ? "创作总览" : id === "chapters" ? `${unit}工坊` : id === "memory" ? "故事记忆" : id === "review" ? "质量审稿" : "视频工坊"}</button>)}</div>
       <div className="content-area">{projectView === "overview" ? <>
         <section className="hero-card"><div><span className="eyebrow">CURRENT MISSION</span><h2>{stageNames[project.stage]}</h2><p>{project.premise}</p><div className="progress"><i style={{ width: `${project.progress}%` }}></i></div><small>{project.progress}% · 已完成 {project.currentChapter}/{project.totalChapters} {unit}</small></div><div className="hero-stat"><strong>{wordLabel(completedWords)}</strong><span>已生成字数</span></div></section>
         <section className="stats-row"><article><span>目标篇幅</span><strong>{wordLabel(project.targetWords)}</strong></article><article><span>完成内容</span><strong>{project.currentChapter} / {project.totalChapters}</strong></article><article><span>结构化记忆</span><strong>{bundle.memory.length}</strong></article><article><span>待重分析</span><strong>{bundle.chapters.filter((item) => item.analysisStatus === "stale").length}</strong></article></section>
         {project.kind === "short" && bundle.shortSpec && <section className="concept-strip"><div><span>目标情绪</span><b>{bundle.shortSpec.targetEmotion}</b></div><div><span>叙事视角</span><b>{bundle.shortSpec.pointOfView}</b></div><div><span>核心反转</span><b>{bundle.shortSpec.coreReversal || "等待生成"}</b></div></section>}
         <section className="section-block"><div className="section-title"><div><span className="eyebrow">CORE DOCUMENTS</span><h2>核心文档</h2></div></div><div className="card-grid">{bundle.artifacts.map((artifact) => <article className="document-card" key={artifact.id}><div><span>V{artifact.version}</span><button onClick={() => void removeEntity("artifact", artifact.id, artifact.title)}>删除</button></div><h3>{artifact.title}</h3><p>{artifact.content.replace(/[#*]/g, "").slice(0, 130)}…</p><button className="text-button" onClick={() => setActiveArtifact(artifact)}>打开文档 →</button></article>)}{!bundle.artifacts.length && <div className="muted-card">点击“生成下一步”创建首份核心文档。</div>}</div></section>
         <section className="section-block"><div className="section-title"><div><span className="eyebrow">RECENT RUNS</span><h2>生成记录</h2></div></div><div className="run-list">{bundle.runs.slice(0, 6).map((run) => <div key={run.id}><i className={run.status}></i><span><b>{stageNames[run.stage] || run.stage}</b><small>{run.message}</small></span><time>{dateLabel(run.createdAt)}</time><button onClick={() => void removeEntity("run", run.id, run.message)}>删除</button></div>)}</div></section>
-           </> : projectView === "chapters" ? <section className="section-block"><div className="section-title"><div><span className="eyebrow">VERSIONED MANUSCRIPT</span><h2>{unit}节工坊</h2></div><p>可编辑正文与细纲；保存后不会自动覆盖记忆，需要手动重新分析。</p></div><div className="chapter-list">{bundle.chapters.map((chapter) => <article key={chapter.id} className={chapter.analysisStatus === "stale" ? "stale" : ""}><div className="chapter-number">{String(chapter.chapterNo).padStart(2, "0")}</div><div className="chapter-copy"><h3>{chapter.title || `未命名第${chapter.chapterNo}${unit}`}</h3><p>{chapter.outline}</p><small>{chapter.status === "complete" ? `${chapter.wordCount} 字 · 审稿 ${chapter.reviewScore}` : "等待生成"}{chapter.analysisStatus === "stale" && " · 摘要/记忆待重分析"}</small></div><div className="chapter-actions"><button onClick={() => void openChapter(chapter)}>编辑</button>{chapter.analysisStatus === "stale" && <button onClick={() => void reanalyze(chapter.id)}>重分析</button>}<button type="button" className="deslop-button" disabled={!chapter.content.trim() || deslopBusyChapterId !== null} title={chapter.content.trim() ? "调用当前激活的去 AI Skill，生成一个新版本" : "章节暂无正文"} onClick={() => void deslopChapter(chapter)}>{deslopBusyChapterId === chapter.id ? "处理中…" : "去 AI"}</button><button className="danger-link" onClick={() => void removeEntity("chapter", chapter.id, chapter.title)}>删除</button></div></article>)}</div></section> : projectView === "memory" ? <section className="section-block"><div className="section-title"><div><span className="eyebrow">STRUCTURED MEMORY</span><h2>故事记忆</h2></div></div><div className="memory-grid">{bundle.memory.map((item) => <article key={item.id}><div><span>{item.type}</span><em>{item.importance}</em></div><h3>{item.title}</h3><p>{item.content}</p><footer>第 {item.chapterNo} {unit}<button onClick={() => void removeEntity("memory", item.id, item.title)}>删除</button></footer></article>)}{!bundle.memory.length && <div className="muted-card">章节完成后会自动提取人物、伏笔、时间线与世界规则。</div>}</div></section> : <section className="section-block"><div className="section-title"><div><span className="eyebrow">QUALITY REVIEW</span><h2>质量审稿</h2></div></div><div className="issue-list">{bundle.issues.map((issue) => <article key={issue.id}><span className={`severity ${issue.severity}`}>{issue.severity}</span><div><h3>第 {issue.chapterNo} {unit} · {issue.category}</h3><p>{issue.message}</p></div><em>{issue.status}</em><button onClick={() => void removeEntity("issue", issue.id, issue.message)}>删除</button></article>)}</div></section>}</div>
+           </> : projectView === "chapters" ? <section className="section-block"><div className="section-title"><div><span className="eyebrow">VERSIONED MANUSCRIPT</span><h2>{unit}节工坊</h2></div><p>可编辑正文与细纲；保存后不会自动覆盖记忆，需要手动重新分析。</p></div><div className="chapter-list">{bundle.chapters.map((chapter) => <article key={chapter.id} className={chapter.analysisStatus === "stale" ? "stale" : ""}><div className="chapter-number">{String(chapter.chapterNo).padStart(2, "0")}</div><div className="chapter-copy"><h3>{chapter.title || `未命名第${chapter.chapterNo}${unit}`}</h3><p>{chapter.outline}</p><small>{chapter.status === "complete" ? `${chapter.wordCount} 字 · 审稿 ${chapter.reviewScore}` : "等待生成"}{chapter.analysisStatus === "stale" && " · 摘要/记忆待重分析"}</small></div><div className="chapter-actions"><button onClick={() => void openChapter(chapter)}>编辑</button>{chapter.analysisStatus === "stale" && <button onClick={() => void reanalyze(chapter.id)}>重分析</button>}<button type="button" className="deslop-button" disabled={!chapter.content.trim() || deslopBusyChapterId !== null} title={chapter.content.trim() ? "调用当前激活的去 AI Skill，生成一个新版本" : "章节暂无正文"} onClick={() => void deslopChapter(chapter)}>{deslopBusyChapterId === chapter.id ? "处理中…" : "去 AI"}</button><button className="danger-link" onClick={() => void removeEntity("chapter", chapter.id, chapter.title)}>删除</button></div></article>)}</div></section> : projectView === "memory" ? <section className="section-block"><div className="section-title"><div><span className="eyebrow">STRUCTURED MEMORY</span><h2>故事记忆</h2></div></div><div className="memory-grid">{bundle.memory.map((item) => <article key={item.id}><div><span>{item.type}</span><em>{item.importance}</em></div><h3>{item.title}</h3><p>{item.content}</p><footer>第 {item.chapterNo} {unit}<button onClick={() => void removeEntity("memory", item.id, item.title)}>删除</button></footer></article>)}{!bundle.memory.length && <div className="muted-card">章节完成后会自动提取人物、伏笔、时间线与世界规则。</div>}</div></section> : projectView === "review" ? <section className="section-block"><div className="section-title"><div><span className="eyebrow">QUALITY REVIEW</span><h2>质量审稿</h2></div></div><div className="issue-list">{bundle.issues.map((issue) => <article key={issue.id}><span className={`severity ${issue.severity}`}>{issue.severity}</span><div><h3>第 {issue.chapterNo} {unit} · {issue.category}</h3><p>{issue.message}</p></div><em>{issue.status}</em><button onClick={() => void removeEntity("issue", issue.id, issue.message)}>删除</button></article>)}</div></section> : renderVideoWorkbench(project, unit)}</div>
     </>;
   }
 
@@ -579,23 +852,6 @@ export function Studio() {
 
   function renderSkills() {
     return <><header className="topbar"><div><span className="eyebrow">SKILL REGISTRY</span><h1>Skill 管理</h1><p>13 个上游 Skill · 草稿/发布/激活 · 手动检查 GitHub 更新</p></div><div className="top-actions"><button className="ghost" onClick={() => void api.checkSkillUpdates().then((result) => { notify(result.message); return refreshSkills(); }).catch(fail)}>检查上游更新</button><button className="primary" disabled={!editingVersion} onClick={createSkillDraft}>基于当前版本新建草稿</button></div></header><div className="content-area skill-layout"><aside className="skill-catalog">{skills.map((skill) => <button className={selectedSkill?.id === skill.id ? "selected" : ""} key={skill.id} onClick={() => void selectSkill(skill)}><i className={skill.enabled ? "on" : "off"}></i><span><b>{skill.name}</b><small>{skill.slug} · {skill.category}</small></span>{skill.executable && <em>可执行</em>}</button>)}</aside><section className="skill-editor">{selectedSkill && editingVersion ? <><div className="skill-head"><div><span className="eyebrow">{selectedSkill.slug}</span><h2>{selectedSkill.name}</h2><p>{selectedSkill.description}</p></div><label className="switch"><input type="checkbox" checked={selectedSkill.enabled} onChange={(e) => void api.enableSkill(selectedSkill.id, e.target.checked).then(() => refreshSkills(selectedSkill.id)).catch(fail)}/><span></span>{selectedSkill.enabled ? "已启用" : "已停用"}</label></div><div className="version-strip">{skillVersions.map((version) => <button className={editingVersion.id === version.id ? "selected" : ""} key={version.id} onClick={() => setEditingVersion(version)}><b>{version.version}</b><small>{version.source} · {version.status}</small>{selectedSkill.activeVersionId === version.id && <em>活动</em>}</button>)}</div><div className="skill-meta"><label>绑定模型<select value={editingVersion.modelProfileId || ""} disabled={editingVersion.source === "builtin"} onChange={(e) => setEditingVersion({ ...editingVersion, modelProfileId: e.target.value || null })}><option value="">默认模型</option>{profiles.map((profile) => <option value={profile.id} key={profile.id}>{profile.name}</option>)}</select></label><label>变更说明<input value={editingVersion.changelog} disabled={editingVersion.source === "builtin" || editingVersion.status === "published"} onChange={(e) => setEditingVersion({ ...editingVersion, changelog: e.target.value })}/></label></div><label className="editor-label">Markdown 指令<textarea className="skill-markdown" value={editingVersion.markdown} readOnly={editingVersion.source === "builtin" || editingVersion.status === "published"} onChange={(e) => setEditingVersion({ ...editingVersion, markdown: e.target.value })}/></label><details><summary>高级参数（JSON）</summary><div className="form-grid"><label>参数 JSON<textarea rows={5} value={editingVersion.parametersJson} readOnly={editingVersion.source === "builtin" || editingVersion.status === "published"} onChange={(e) => setEditingVersion({ ...editingVersion, parametersJson: e.target.value })}/></label><label>参考资料 JSON<textarea rows={5} value={editingVersion.referencesJson} readOnly={editingVersion.source === "builtin" || editingVersion.status === "published"} onChange={(e) => setEditingVersion({ ...editingVersion, referencesJson: e.target.value })}/></label></div></details><footer className="editor-actions">{editingVersion.id && editingVersion.status === "published" && selectedSkill.activeVersionId !== editingVersion.id && <button onClick={() => void api.activateSkill(selectedSkill.id, editingVersion.id).then(() => refreshSkills(selectedSkill.id)).catch(fail)}>激活此版本</button>}{editingVersion.source !== "builtin" && editingVersion.id && selectedSkill.activeVersionId !== editingVersion.id && <button className="danger-ghost" onClick={() => void removeEntity("skill_version", editingVersion.id, `${selectedSkill.name} ${editingVersion.version}`)}>删除版本</button>}{editingVersion.status === "draft" && <><button className="primary" onClick={() => void saveSkill()}>保存草稿</button>{editingVersion.id && <button className="primary accent" onClick={() => void publishSkill()}>发布并激活</button>}</>}</footer></> : <div className="empty-state"><h2>选择一个 Skill</h2></div>}</section></div></>;
-  }
-
-  function renderWebTokenLogin(adapterMode: Extract<SaveModelProfileInput["adapterMode"], "deepseek_web" | "zhipu_web">) {
-    const activeForProfile = webTokenStatus && webTokenStatus.profileId === profileForm.id && webTokenStatus.provider === adapterMode ? webTokenStatus : null;
-    const isReady = activeForProfile?.tokenReady === true;
-    const isInProgress = activeForProfile?.status === "awaiting_login";
-    return <section className="web-token-login">
-      <div className="web-token-login-head"><div><b>安全网页登录绑定</b><small>在隔离 Chrome 中完成登录后，应用只暂存来自该服务站点认证请求的令牌。</small></div><span className={`status-pill ${isReady ? "complete" : isInProgress ? "running" : activeForProfile?.status || ""}`}>{isReady ? "可确认保存" : isInProgress ? "等待登录" : "未开始"}</span></div>
-      <p>请自行输入账号密码、完成 MFA 或验证码，并在登录后发送一条测试消息。应用不会代填密码、绕过验证码或读取你的日常浏览器数据。</p>
-      {adapterMode === "zhipu_web" && <small className="field-help">智谱网页签名参数会随本次网页登录从公开前端资源自动同步，并保存到 Windows 凭据库（7 天内供下次启动复用）；仅手工粘贴令牌时也请至少运行一次网页登录，否则入口 WAF 可能阻止资源发现。</small>}
-      {activeForProfile && <div className={activeForProfile.status === "error" ? "web-token-message error" : "web-token-message"}>{activeForProfile.message}{isReady && activeForProfile.tokenPreview && <><br />已检测到令牌：<code>{activeForProfile.tokenPreview}</code>（仅为掩码）</>}</div>}
-      <div className="web-token-actions">
-        {!isInProgress && !isReady && <button type="button" className="primary" disabled={webTokenBusy} onClick={() => void beginWebTokenLogin()}>打开隔离浏览器并登录</button>}
-        {isInProgress && <><button type="button" disabled={webTokenBusy} onClick={() => void refreshWebTokenLogin()}>检查登录状态</button><button type="button" className="ghost" disabled={webTokenBusy} onClick={() => void cancelWebTokenLogin()}>取消</button></>}
-        {isReady && <><button type="button" className="primary" disabled={webTokenBusy} onClick={() => void confirmWebTokenLogin()}>确认并安全保存到此档案</button><button type="button" className="ghost" disabled={webTokenBusy} onClick={() => void cancelWebTokenLogin()}>丢弃本次令牌</button></>}
-      </div>
-    </section>;
   }
 
   function renderTokenGuide(adapterMode: SaveModelProfileInput["adapterMode"]) {
@@ -622,11 +878,19 @@ export function Studio() {
     </details>;
   }
 
+  function renderMediaModels() {
+    const hasSoraProfile = mediaProfiles.some((profile) => profile.capability === "video" && profile.model.toLowerCase().startsWith("sora-2"));
+    return <div className="model-layout media-model-layout">
+      <section className="profile-list"><div className="model-section-note"><b>媒体模型档案</b><span>图像模型用于人物定妆和分镜图，视频模型用于动态镜头。API Key 只保存到系统凭据库；已生成素材不会因删除档案而丢失。</span></div>{mediaProfiles.map((profile) => <article key={profile.id}><div><span className={`status-dot ${profile.hasApiKey ? "connected" : ""}`}></span><div><h3>{profile.name} {profile.isDefault && <em>默认</em>}</h3><p>{profile.capability === "image" ? "图像生成" : "视频生成"} · {profile.providerName} · {profile.model}</p><small>{profile.baseUrl} · {profile.size} · {profile.hasApiKey ? "Key 已保存" : "缺少 Key"}</small></div></div><div><button disabled={mediaProfileBusy} onClick={() => editMediaProfile(profile)}>编辑</button><button className="danger-link" disabled={mediaProfileBusy} onClick={() => void deleteMediaProfile(profile)}>删除</button></div></article>)}{!mediaProfiles.length && <div className="muted-card">还没有媒体模型档案，请在右侧新增图像或视频模型。</div>}</section>
+      <form className="profile-form media-model-form" autoComplete="off" onSubmit={saveMediaProfile}><span className="eyebrow">{mediaProfileForm.id ? "EDIT MEDIA PROFILE" : "NEW MEDIA PROFILE"}</span><h2>{mediaProfileForm.id ? "编辑媒体模型" : "新增媒体模型"}</h2><p className="field-help">保存后可在任意项目的视频工坊中选择。媒体服务需要兼容青龙使用的图像/视频接口契约。</p><label>能力<select disabled={Boolean(mediaProfileForm.id) || mediaProfileBusy} value={mediaProfileForm.capability} onChange={(event) => { const capability = event.target.value as "image" | "video"; setMediaProfileForm({ ...initialMediaProfile, capability, name: capability === "image" ? "OpenAI 图像生成" : "OpenAI 视频生成", model: capability === "image" ? "gpt-image-1.5" : "sora-2", size: capability === "image" ? "1024x1536" : "720x1280" }); }}><option value="image">图像生成</option><option value="video">视频生成</option></select></label><label>档案名称<input required value={mediaProfileForm.name} disabled={mediaProfileBusy} onChange={(event) => setMediaProfileForm({ ...mediaProfileForm, name: event.target.value })}/></label><label>服务名称<input value={mediaProfileForm.providerName} disabled={mediaProfileBusy} onChange={(event) => setMediaProfileForm({ ...mediaProfileForm, providerName: event.target.value })}/></label><label>Base URL<input required value={mediaProfileForm.baseUrl} disabled={mediaProfileBusy} onChange={(event) => setMediaProfileForm({ ...mediaProfileForm, baseUrl: event.target.value })} spellCheck={false}/></label><label>模型 ID<input required value={mediaProfileForm.model} disabled={mediaProfileBusy} onChange={(event) => setMediaProfileForm({ ...mediaProfileForm, model: event.target.value })} spellCheck={false}/></label><label>输出尺寸<select disabled={mediaProfileBusy} value={mediaProfileForm.size} onChange={(event) => setMediaProfileForm({ ...mediaProfileForm, size: event.target.value })}>{mediaProfileForm.capability === "image" ? <><option value="1024x1536">1024×1536 竖图</option><option value="1024x1024">1024×1024 方图</option><option value="1536x1024">1536×1024 横图</option></> : <><option value="720x1280">720×1280 竖屏</option><option value="1280x720">1280×720 横屏</option><option value="1024x1792">1024×1792 高清竖屏</option><option value="1792x1024">1792×1024 高清横屏</option></>}</select></label><label>API Key<input type="password" value={mediaProfileForm.apiKey || ""} disabled={mediaProfileBusy} onChange={(event) => setMediaProfileForm({ ...mediaProfileForm, apiKey: event.target.value })} placeholder={mediaProfileForm.id ? "留空则保留原 Key" : "仅保存到系统凭据库"} autoComplete="off"/></label><label className="check"><input type="checkbox" checked={mediaProfileForm.isDefault} disabled={mediaProfileBusy} onChange={(event) => setMediaProfileForm({ ...mediaProfileForm, isDefault: event.target.checked })}/>设为该能力的默认模型</label>{hasSoraProfile && <div className="video-profile-warning">OpenAI 已公告 Videos API 与 Sora 2 将于 2026-09-24 停止服务。请提前准备兼容服务并验证单镜头。</div>}<div><button type="button" className="ghost" disabled={mediaProfileBusy} onClick={() => setMediaProfileForm(initialMediaProfile)}>清空</button>{mediaProfileForm.id && <button type="button" className="ghost" disabled={mediaProfileBusy} onClick={() => setMediaProfileForm(initialMediaProfile)}>取消编辑</button>}<button className="primary" disabled={mediaProfileBusy}>{mediaProfileBusy ? "保存中…" : mediaProfileForm.id ? "保存修改" : "保存媒体模型"}</button></div></form>
+    </div>;
+  }
+
   function renderModels() {
-    return <><header className="topbar"><div><span className="eyebrow">MODEL PROFILES</span><h1>模型档案</h1><p>普通档案调用 OpenAI 兼容接口；选择 DeepSeek 或智谱清言网页反代后只需填写 Bearer 令牌，连接参数会自动设置。</p></div></header><div className="content-area model-layout">
+    return <><header className="topbar"><div><span className="eyebrow">MODEL PROFILES</span><h1>模型档案</h1><p>统一管理写作模型与视频工坊使用的媒体模型；密钥分别保存在系统凭据库。</p></div></header><div className="content-area"><div className="model-tabs"><button className={modelTab === "writing" ? "active" : ""} onClick={() => setModelTab("writing")}>写作模型</button><button className={modelTab === "media" ? "active" : ""} onClick={() => setModelTab("media")}>媒体模型</button></div>{modelTab === "writing" ? <div className="model-layout">
       <section className="profile-list">{profiles.map((profile) => { const isDeepSeekWeb = profile.adapterMode === "deepseek_web"; const isZhipuWeb = profile.adapterMode === "zhipu_web"; return <article key={profile.id}><div><span className={`status-dot ${profile.hasApiKey ? "connected" : ""}`}></span><div><h3>{profile.name} {profile.isDefault && <em>默认</em>}</h3><p>{profile.providerName} · {profile.model || "演示引擎"}</p><small>{isDeepSeekWeb ? "DeepSeek 网页反代 · Bearer 令牌" : isZhipuWeb ? "智谱清言网页反代 · Bearer 令牌" : profile.baseUrl}</small><small>调用间隔：{profile.requestIntervalMs ? `${profile.requestIntervalMs / 1000} 秒` : "不限制"}</small></div></div><div><button onClick={() => setProfileForm({ id: profile.id, name: profile.name, baseUrl: profile.baseUrl, model: profile.model, providerName: profile.providerName, adapterMode: profile.adapterMode || "openai", apiKey: "", isDefault: profile.isDefault, requestIntervalMs: profile.requestIntervalMs })}>编辑</button><button className="danger-link" onClick={() => void removeEntity("model_profile", profile.id, profile.name)}>删除</button></div></article>; })}</section>
-      <form className="profile-form" onSubmit={saveProfile}><span className="eyebrow">{profileForm.id ? "EDIT PROFILE" : "NEW PROFILE"}</span><h2>{profileForm.id ? "编辑模型档案" : "添加模型档案"}</h2><label>档案名称<input value={profileForm.name} onChange={(e) => setProfileForm({ ...profileForm, name: e.target.value })}/></label><label>连接方式<select value={profileForm.adapterMode} onChange={(e) => { const adapterMode = e.target.value as SaveModelProfileInput["adapterMode"]; const isDeepSeekWeb = adapterMode === "deepseek_web"; const isZhipuWeb = adapterMode === "zhipu_web"; setProfileForm({ ...profileForm, adapterMode, apiKey: "", baseUrl: isDeepSeekWeb ? "https://chat.deepseek.com/api/v0" : isZhipuWeb ? "https://chatglm.cn/chatglm/backend-api" : profileForm.baseUrl, model: isDeepSeekWeb ? "deepseek-web" : isZhipuWeb ? "chatglm" : profileForm.model, providerName: isDeepSeekWeb ? "DeepSeek 网页反代" : isZhipuWeb ? "智谱清言网页反代" : profileForm.providerName }); }}><option value="openai">OpenAI 兼容接口</option><option value="deepseek_web">DeepSeek 网页反代（Bearer）</option><option value="zhipu_web">智谱清言网页反代（Bearer）</option></select></label>{profileForm.adapterMode === "deepseek_web" ? <div className="field-help proxy-warning">只需填写你本人 DeepSeek 网页账号的 Bearer 令牌。系统会调用 DeepSeek 网页协议并保留其会话额度；不会绕过验证码、风控或账户限制。<a className="official-link" href="https://chat.deepseek.com/" target="_blank" rel="noreferrer">DeepSeek 官网：https://chat.deepseek.com/ ↗</a></div> : profileForm.adapterMode === "zhipu_web" ? <div className="field-help proxy-warning">只需填写你本人智谱清言网页账号的 chatglm_refresh_token（Bearer 令牌）。系统会调用网页流式接口；网页协议可能变化，请仅用于你本人账号并遵守服务协议。<a className="official-link" href="https://chatglm.cn/main/alltoolsdetail?lang=zh" target="_blank" rel="noreferrer">智谱清言官网：https://chatglm.cn/main/alltoolsdetail?lang=zh ↗</a></div> : <><label>服务名称<input value={profileForm.providerName} onChange={(e) => setProfileForm({ ...profileForm, providerName: e.target.value })}/></label><label>Base URL<input value={profileForm.baseUrl} onChange={(e) => setProfileForm({ ...profileForm, baseUrl: e.target.value })}/><small className="field-help">例如 https://api.openai.com/v1；接口需要兼容 /chat/completions。</small></label><label>模型 ID<input value={profileForm.model} onChange={(e) => setProfileForm({ ...profileForm, model: e.target.value })} placeholder="例如 gpt-4o-mini"/></label></>}{profileForm.adapterMode !== "openai" && <>{renderWebTokenLogin(profileForm.adapterMode)}{renderTokenGuide(profileForm.adapterMode)}</>}<label>Bearer 令牌<input type="password" value={profileForm.apiKey || ""} onChange={(e) => setProfileForm({ ...profileForm, apiKey: e.target.value })} placeholder={profileForm.id ? "留空则保留原值" : "仅存入 Windows 凭据库"}/></label><label>调用间隔（秒）<input type="number" min={0} max={300} step={0.5} value={profileForm.requestIntervalMs / 1000} onChange={(e) => setProfileForm({ ...profileForm, requestIntervalMs: Math.min(300000, Math.max(0, Math.round(Number(e.target.value || 0) * 1000))) })}/><small className="field-help">0 表示不限制；网页端额度和服务限制仍然有效。</small></label><label className="check"><input type="checkbox" checked={profileForm.isDefault} onChange={(e) => setProfileForm({ ...profileForm, isDefault: e.target.checked })}/>设为默认模型</label><div><button type="button" className="ghost" onClick={() => setProfileForm(initialProfile)}>清空</button><button className="primary" disabled={busy}>保存档案</button></div></form>
-    </div></>;
+      <form className="profile-form" onSubmit={saveProfile}><span className="eyebrow">{profileForm.id ? "EDIT PROFILE" : "NEW PROFILE"}</span><h2>{profileForm.id ? "编辑模型档案" : "添加模型档案"}</h2><label>档案名称<input value={profileForm.name} onChange={(e) => setProfileForm({ ...profileForm, name: e.target.value })}/></label><label>连接方式<select value={profileForm.adapterMode} onChange={(e) => { const adapterMode = e.target.value as SaveModelProfileInput["adapterMode"]; const isDeepSeekWeb = adapterMode === "deepseek_web"; const isZhipuWeb = adapterMode === "zhipu_web"; setProfileForm({ ...profileForm, adapterMode, baseUrl: isDeepSeekWeb ? "https://chat.deepseek.com/api/v0" : isZhipuWeb ? "https://chatglm.cn/chatglm/backend-api" : profileForm.baseUrl, model: isDeepSeekWeb ? "deepseek-web" : isZhipuWeb ? "chatglm" : profileForm.model, providerName: isDeepSeekWeb ? "DeepSeek 网页反代" : isZhipuWeb ? "智谱清言网页反代" : profileForm.providerName }); }}><option value="openai">OpenAI 兼容接口</option><option value="deepseek_web">DeepSeek 网页反代（Bearer）</option><option value="zhipu_web">智谱清言网页反代（Bearer）</option></select></label>{profileForm.adapterMode === "deepseek_web" ? <div className="field-help proxy-warning">只需填写你本人 DeepSeek 网页账号的 Bearer 令牌。系统会调用 DeepSeek 网页协议并保留其会话额度；不会绕过验证码、风控或账户限制。<a className="official-link" href="https://chat.deepseek.com/" target="_blank" rel="noreferrer">DeepSeek 官网：https://chat.deepseek.com/ ↗</a></div> : profileForm.adapterMode === "zhipu_web" ? <div className="field-help proxy-warning">只需填写你本人智谱清言网页账号的 chatglm_refresh_token（Bearer 令牌）。系统会调用网页流式接口；网页协议可能变化，请仅用于你本人账号并遵守服务协议。<a className="official-link" href="https://chatglm.cn/main/alltoolsdetail?lang=zh" target="_blank" rel="noreferrer">智谱清言官网：https://chatglm.cn/main/alltoolsdetail?lang=zh ↗</a></div> : <><label>服务名称<input value={profileForm.providerName} onChange={(e) => setProfileForm({ ...profileForm, providerName: e.target.value })}/></label><label>Base URL<input value={profileForm.baseUrl} onChange={(e) => setProfileForm({ ...profileForm, baseUrl: e.target.value })}/><small className="field-help">例如 https://api.openai.com/v1；接口需要兼容 /chat/completions。</small></label><label>模型 ID<input value={profileForm.model} onChange={(e) => setProfileForm({ ...profileForm, model: e.target.value })} placeholder="例如 gpt-4o-mini"/></label></>}{["deepseek_web", "zhipu_web"].includes(profileForm.adapterMode) && renderTokenGuide(profileForm.adapterMode)}<label>Bearer 令牌<input type="password" value={profileForm.apiKey || ""} onChange={(e) => setProfileForm({ ...profileForm, apiKey: e.target.value })} placeholder={profileForm.id ? "留空则保留原值" : "仅存入 Windows 凭据库"}/></label><label>调用间隔（秒）<input type="number" min={0} max={300} step={0.5} value={profileForm.requestIntervalMs / 1000} onChange={(e) => setProfileForm({ ...profileForm, requestIntervalMs: Math.min(300000, Math.max(0, Math.round(Number(e.target.value || 0) * 1000))) })}/><small className="field-help">0 表示不限制；网页端额度和服务限制仍然有效。</small></label><label className="check"><input type="checkbox" checked={profileForm.isDefault} onChange={(e) => setProfileForm({ ...profileForm, isDefault: e.target.checked })}/>设为默认模型</label><div><button type="button" className="ghost" onClick={() => setProfileForm(initialProfile)}>清空</button><button className="primary" disabled={busy}>保存档案</button></div></form>
+    </div> : renderMediaModels()}</div></>;
   }
 
   function renderConversations() {

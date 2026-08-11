@@ -2,7 +2,7 @@ import type {
   BrowserSessionStatus, ChapterRevision, CreateProjectInput, CreateScanJobInput, EngineInfo, ModelConversation, ModelProfile,
   PremiseAssistInput, PremiseAssistResponse, ProjectBundle, SaveModelProfileInput, SaveSkillDraftInput, ScanBundle, ScanJob, SkillDefinition,
   DeslopChapterInput, SkillUpdateResult, SkillVersion, StoryProject, TrashItem, UpdateChapterInput, ChapterAssistInput, ChapterAssistResponse, FreeSession, FreeSessionBundle,
-  CreateFreeSessionInput, UpdateFreeSessionInput, WebLoginStatus,
+  CreateFreeSessionInput, UpdateFreeSessionInput, MediaProfile, SaveMediaProfileInput, VideoProductionState,
 } from "./types";
 
 export interface DesktopModelSettings { baseUrl: string; model: string; providerName: string; adapterMode: "openai" | "deepseek_web" | "zhipu_web"; hasApiKey: boolean; apiKey?: string; requestIntervalMs: number; }
@@ -32,10 +32,6 @@ export const api = {
   emptyTrash: () => invoke<void>("empty_trash"),
   modelProfiles: () => invoke<ModelProfile[]>("list_model_profiles"),
   saveModelProfile: (input: SaveModelProfileInput) => invoke<ModelProfile>("save_model_profile", { input }),
-  startWebLogin: (profileId: string) => invoke<WebLoginStatus>("start_web_login", { profileId }),
-  webLoginStatus: () => invoke<WebLoginStatus>("get_web_login_status"),
-  confirmWebLoginToken: (profileId: string) => invoke<WebLoginStatus>("confirm_web_login_token", { profileId }),
-  cancelWebLogin: () => invoke<WebLoginStatus>("cancel_web_login"),
   conversations: () => invoke<ModelConversation[]>("list_model_conversations"),
   deleteConversation: (conversationId: string) => invoke<void>("delete_model_conversation", { conversationId }),
   clearConversations: () => invoke<void>("clear_model_conversations"),
@@ -66,6 +62,26 @@ export const api = {
   browserStatus: () => invoke<BrowserSessionStatus>("get_browser_status"),
   launchBrowser: () => invoke<BrowserSessionStatus>("launch_scan_browser"),
   exportNovel: (projectId: string) => invoke<string | null>("export_novel", { projectId }),
+  videoProduction: (projectId: string) => invoke<VideoProductionState>("get_video_production", { projectId }),
+  mediaProfiles: () => invoke<MediaProfile[]>("list_media_profiles"),
+  saveMediaProfile: (input: SaveMediaProfileInput) => invoke<MediaProfile>("save_media_profile", { input }),
+  deleteMediaProfile: (profileId: string) => invoke<MediaProfile[]>("delete_media_profile", { profileId }),
+  saveVideoSettings: (projectId: string, imageProfileId: string | null, videoProfileId: string | null) =>
+    invoke<VideoProductionState>("save_video_project_settings", { input: { projectId, imageProfileId, videoProfileId } }),
+  generateCharacterReference: (projectId: string, characterId: string, profileId: string) =>
+    invoke<VideoProductionState>("generate_character_reference", { projectId, characterId, profileId }),
+  importCharacterReference: (projectId: string, characterId: string) =>
+    invoke<VideoProductionState | null>("import_character_reference", { projectId, characterId }),
+  generateStoryboardImage: (projectId: string, shotId: string, profileId: string) =>
+    invoke<VideoProductionState>("generate_storyboard_image", { projectId, shotId, profileId }),
+  startShotVideo: (projectId: string, shotId: string, profileId: string) =>
+    invoke<VideoProductionState>("start_shot_video", { projectId, shotId, profileId }),
+  refreshVideoJobs: (projectId: string) => invoke<VideoProductionState>("refresh_video_jobs", { projectId }),
+  abandonVideoJob: (projectId: string, jobId: string) => invoke<VideoProductionState>("abandon_video_job", { projectId, jobId }),
+  videoAssetPreviewPath: (assetId: string) => invoke<string>("get_video_asset_preview_path", { assetId }),
+  exportVideoAsset: (assetId: string) => invoke<string | null>("export_video_asset", { assetId }),
+  composeSceneVideo: (projectId: string, sceneId: string) => invoke<VideoProductionState>("compose_scene_video", { projectId, sceneId }),
+  composeProjectVideo: (projectId: string) => invoke<VideoProductionState>("compose_project_video", { projectId }),
 };
 
 export async function getDesktopModelSettings() { return invoke<DesktopModelSettings>("get_model_settings"); }

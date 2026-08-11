@@ -522,20 +522,6 @@ pub struct BrowserSessionStatus {
     pub message: String,
 }
 
-/// Status of a provider-specific, user-operated browser login.  The token is
-/// deliberately never serialized; only a short preview is exposed to the UI.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WebLoginStatus {
-    pub profile_id: String,
-    pub provider: String,
-    pub status: String,
-    pub message: String,
-    pub profile_path: String,
-    pub token_ready: bool,
-    pub token_preview: Option<String>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillUpdateResult {

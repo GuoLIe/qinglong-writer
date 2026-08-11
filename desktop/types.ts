@@ -46,20 +46,6 @@ export interface CreateFreeSessionInput { title: string; mode: FreeMode; context
 export interface UpdateFreeSessionInput { title: string; mode: FreeMode; contextType: FreeContextType; projectId?: string | null; customContext: string; modelProfileId?: string | null; pinned: boolean; }
 export interface ModelProfile { id: string; name: string; baseUrl: string; model: string; providerName: string; adapterMode: ModelAdapterMode; hasApiKey: boolean; isDefault: boolean; requestIntervalMs: number; createdAt: string; updatedAt: string; }
 export interface SaveModelProfileInput { id?: string; name: string; baseUrl: string; model: string; providerName: string; adapterMode: ModelAdapterMode; apiKey?: string; isDefault: boolean; requestIntervalMs: number; }
-/**
- * The token itself is deliberately never returned to the renderer.  It stays in
- * the Rust process until the user confirms that it should be bound to a profile.
- */
-export interface WebLoginStatus {
-  profileId: string;
-  provider: string;
-  status: "idle" | "awaiting_login" | "token_ready" | "saved" | "cancelled" | "expired" | "error";
-  message: string;
-  profilePath: string;
-  tokenReady: boolean;
-  /** A backend-produced redacted preview, for example `sk-••••8a2f`; never the token itself. */
-  tokenPreview: string | null;
-}
 
 export interface SkillDefinition { id: string; slug: string; name: string; description: string; category: string; enabled: boolean; executable: boolean; activeVersionId: string; upstreamVersion: string; upstreamCommit: string; }
 export interface SkillVersion { id: string; skillId: string; version: string; status: "draft" | "published"; source: "builtin" | "user" | "upstream"; markdown: string; referencesJson: string; parametersJson: string; modelProfileId: string | null; parentVersionId: string | null; changelog: string; checksum: string; createdAt: string; publishedAt: string | null; }
@@ -73,3 +59,131 @@ export interface ScanEntry { id: string; jobId: string; rank: number; bookId: st
 export interface ScanReport { id: string; jobId: string; title: string; content: string; qualityStatus: string; validCount: number; createdAt: string; }
 export interface ScanBundle { job: ScanJob; entries: ScanEntry[]; report: ScanReport | null; }
 export interface BrowserSessionStatus { status: "running" | "stopped" | "unavailable"; chromePath: string; profilePath: string; port: number; message: string; }
+
+export interface VideoCharacter {
+  id: string;
+  name: string;
+  aliases: string[];
+  description: string;
+  chapterNo: number;
+  importance: number;
+  consistencyKey: string;
+  locked: boolean;
+  conflicts: string[];
+}
+export interface VideoShot {
+  id: string;
+  index: number;
+  summary: string;
+  camera: string;
+  imagePrompt: string;
+  videoPrompt: string;
+  characters: string[];
+  consistencyKeys: string[];
+  durationSeconds: number;
+}
+export interface VideoScene {
+  id: string;
+  sourceChapterId: string;
+  chapterNo: number;
+  title: string;
+  summary: string;
+  characters: string[];
+  shotCount: number;
+  status: "ready" | "draft";
+  shots: VideoShot[];
+}
+export interface VideoWorkbenchStats {
+  characters: number;
+  scenes: number;
+  storyboards: number;
+  tasks: number;
+  completedChapters: number;
+  totalChapters: number;
+}
+export interface VideoWorkbench {
+  projectId: string;
+  title: string;
+  formatVersion: string;
+  aspectRatio: string;
+  characters: VideoCharacter[];
+  scenes: VideoScene[];
+  stats: VideoWorkbenchStats;
+  warnings: string[];
+  ready: boolean;
+}
+export type MediaCapability = "image" | "video";
+export interface MediaProfile {
+  id: string;
+  name: string;
+  capability: MediaCapability;
+  providerName: string;
+  adapterMode: "openai";
+  baseUrl: string;
+  model: string;
+  size: string;
+  hasApiKey: boolean;
+  isDefault: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+export interface SaveMediaProfileInput {
+  id?: string;
+  name: string;
+  capability: MediaCapability;
+  providerName: string;
+  adapterMode: "openai";
+  baseUrl: string;
+  model: string;
+  size: string;
+  apiKey?: string;
+  isDefault: boolean;
+}
+export interface VideoProjectSettings {
+  projectId: string;
+  imageProfileId: string | null;
+  videoProfileId: string | null;
+  aspectRatio: string;
+  updatedAt: string;
+}
+export interface VideoAsset {
+  id: string;
+  projectId: string;
+  assetType: "character_reference" | "storyboard_image" | "shot_video" | "scene_video" | "project_video";
+  entityId: string;
+  consistencyKey: string;
+  prompt: string;
+  providerProfileId: string | null;
+  status: "missing" | "queued" | "in_progress" | "complete" | "stale" | "failed";
+  progress: number;
+  mimeType: string;
+  hasFile: boolean;
+  error: string;
+  createdAt: string;
+  updatedAt: string;
+}
+export interface VideoJob {
+  id: string;
+  projectId: string;
+  assetId: string;
+  providerProfileId: string | null;
+  jobType: string;
+  remoteJobId: string;
+  status: "queued" | "in_progress" | "submission_unknown" | "complete" | "failed" | "cancelled";
+  progress: number;
+  prompt: string;
+  error: string;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+}
+export interface RenderEngineStatus { available: boolean; message: string; }
+export interface VideoProductionState {
+  workbench: VideoWorkbench;
+  profiles: MediaProfile[];
+  settings: VideoProjectSettings;
+  assets: VideoAsset[];
+  jobs: VideoJob[];
+  characterReferencesReady: boolean;
+  renderEngine: RenderEngineStatus;
+}

@@ -1,12 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "青龙小说助手",
-  "version": "0.2.3",
+  "version": "0.2.0",
   "identifier": "com.qinglong.storyassistant",
   "build": {
     "beforeDevCommand": "npm.cmd run dev:ui",
     "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "npm.cmd run build:ui",
+    "beforeBuildCommand": "npm.cmd run build:bundle-ui",
     "frontendDist": "../desktop-dist"
   },
   "app": {
@@ -23,7 +23,13 @@
         "fullscreen": false
       }
     ],
-    "security": { "csp": null }
+    "security": {
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["$APPDATA/video-media/**"]
+      }
+    }
   },
   "bundle": {
     "active": true,
@@ -31,6 +37,7 @@
     "publisher": "Qinglong Story Studio",
     "shortDescription": "长篇与短篇小说全流程桌面创作台",
     "longDescription": "支持长篇、短篇、章节版本管理、真实榜单研究、Skill 管理和多模型配置的本地桌面创作软件。",
+    "resources": ["resources/ffmpeg/"],
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico"],
     "windows": { "nsis": { "displayLanguageSelector": true, "installerIcon": "icons/icon.ico", "installMode": "currentUser" } }
   }
