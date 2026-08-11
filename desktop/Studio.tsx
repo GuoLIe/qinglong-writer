@@ -440,6 +440,34 @@ export function Studio() {
     } catch (reason) { fail(reason); } finally { setBusy(false); }
   };
 
+  const setDefaultProfile = async (profile: ModelProfile) => {
+    if (!profile.hasApiKey) {
+      notify("请先为该档案绑定有效访问令牌，再设为默认模型。");
+      return;
+    }
+    setBusy(true);
+    try {
+      const saved = await api.saveModelProfile({
+        id: profile.id,
+        name: profile.name,
+        baseUrl: profile.baseUrl,
+        model: profile.model,
+        providerName: profile.providerName,
+        adapterMode: profile.adapterMode,
+        apiKey: "",
+        isDefault: true,
+        requestIntervalMs: profile.requestIntervalMs,
+      });
+      setProfiles(await api.modelProfiles());
+      setProfileForm((current) => current.id === profile.id ? { ...current, isDefault: saved.isDefault } : current);
+      notify(saved.isDefault ? `${profile.name} 已设为默认模型。` : "该档案暂未绑定有效访问令牌，不能设为默认模型。");
+    } catch (reason) {
+      fail(reason);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const beginWebTokenLogin = async () => {
     if (profileForm.adapterMode === "openai") return;
     setWebTokenBusy(true); setError("");
@@ -624,7 +652,7 @@ export function Studio() {
 
   function renderModels() {
     return <><header className="topbar"><div><span className="eyebrow">MODEL PROFILES</span><h1>模型档案</h1><p>普通档案调用 OpenAI 兼容接口；选择 DeepSeek 或智谱清言网页反代后只需填写 Bearer 令牌，连接参数会自动设置。</p></div></header><div className="content-area model-layout">
-      <section className="profile-list">{profiles.map((profile) => { const isDeepSeekWeb = profile.adapterMode === "deepseek_web"; const isZhipuWeb = profile.adapterMode === "zhipu_web"; return <article key={profile.id}><div><span className={`status-dot ${profile.hasApiKey ? "connected" : ""}`}></span><div><h3>{profile.name} {profile.isDefault && <em>默认</em>}</h3><p>{profile.providerName} · {profile.model || "演示引擎"}</p><small>{isDeepSeekWeb ? "DeepSeek 网页反代 · Bearer 令牌" : isZhipuWeb ? "智谱清言网页反代 · Bearer 令牌" : profile.baseUrl}</small><small>调用间隔：{profile.requestIntervalMs ? `${profile.requestIntervalMs / 1000} 秒` : "不限制"}</small></div></div><div><button onClick={() => setProfileForm({ id: profile.id, name: profile.name, baseUrl: profile.baseUrl, model: profile.model, providerName: profile.providerName, adapterMode: profile.adapterMode || "openai", apiKey: "", isDefault: profile.isDefault, requestIntervalMs: profile.requestIntervalMs })}>编辑</button><button className="danger-link" onClick={() => void removeEntity("model_profile", profile.id, profile.name)}>删除</button></div></article>; })}</section>
+      <section className="profile-list">{profiles.map((profile) => { const isDeepSeekWeb = profile.adapterMode === "deepseek_web"; const isZhipuWeb = profile.adapterMode === "zhipu_web"; return <article key={profile.id}><div><span className={`status-dot ${profile.hasApiKey ? "connected" : ""}`}></span><div><h3>{profile.name} {profile.isDefault && <em className="default-badge">默认模型</em>}</h3><p>{profile.providerName} · {profile.model || "演示引擎"}</p><small>{isDeepSeekWeb ? "DeepSeek 网页反代 · Bearer 令牌" : isZhipuWeb ? "智谱清言网页反代 · Bearer 令牌" : profile.baseUrl}</small><small>调用间隔：{profile.requestIntervalMs ? `${profile.requestIntervalMs / 1000} 秒` : "不限制"}</small></div></div><div className="profile-actions">{!profile.isDefault && <button type="button" className="default-action" disabled={busy} title={profile.hasApiKey ? "将此档案设为默认模型" : "请先绑定访问令牌"} onClick={() => void setDefaultProfile(profile)}>设为默认模型</button>}<button type="button" onClick={() => setProfileForm({ id: profile.id, name: profile.name, baseUrl: profile.baseUrl, model: profile.model, providerName: profile.providerName, adapterMode: profile.adapterMode || "openai", apiKey: "", isDefault: profile.isDefault, requestIntervalMs: profile.requestIntervalMs })}>编辑</button><button type="button" className="danger-link" onClick={() => void removeEntity("model_profile", profile.id, profile.name)}>删除</button></div></article>; })}</section>
       <form className="profile-form" onSubmit={saveProfile}><span className="eyebrow">{profileForm.id ? "EDIT PROFILE" : "NEW PROFILE"}</span><h2>{profileForm.id ? "编辑模型档案" : "添加模型档案"}</h2><label>档案名称<input value={profileForm.name} onChange={(e) => setProfileForm({ ...profileForm, name: e.target.value })}/></label><label>连接方式<select value={profileForm.adapterMode} onChange={(e) => { const adapterMode = e.target.value as SaveModelProfileInput["adapterMode"]; const isDeepSeekWeb = adapterMode === "deepseek_web"; const isZhipuWeb = adapterMode === "zhipu_web"; setProfileForm({ ...profileForm, adapterMode, apiKey: "", baseUrl: isDeepSeekWeb ? "https://chat.deepseek.com/api/v0" : isZhipuWeb ? "https://chatglm.cn/chatglm/backend-api" : profileForm.baseUrl, model: isDeepSeekWeb ? "deepseek-web" : isZhipuWeb ? "chatglm" : profileForm.model, providerName: isDeepSeekWeb ? "DeepSeek 网页反代" : isZhipuWeb ? "智谱清言网页反代" : profileForm.providerName }); }}><option value="openai">OpenAI 兼容接口</option><option value="deepseek_web">DeepSeek 网页反代（Bearer）</option><option value="zhipu_web">智谱清言网页反代（Bearer）</option></select></label>{profileForm.adapterMode === "deepseek_web" ? <div className="field-help proxy-warning">只需填写你本人 DeepSeek 网页账号的 Bearer 令牌。系统会调用 DeepSeek 网页协议并保留其会话额度；不会绕过验证码、风控或账户限制。<a className="official-link" href="https://chat.deepseek.com/" target="_blank" rel="noreferrer">DeepSeek 官网：https://chat.deepseek.com/ ↗</a></div> : profileForm.adapterMode === "zhipu_web" ? <div className="field-help proxy-warning">只需填写你本人智谱清言网页账号的 chatglm_refresh_token（Bearer 令牌）。系统会调用网页流式接口；网页协议可能变化，请仅用于你本人账号并遵守服务协议。<a className="official-link" href="https://chatglm.cn/main/alltoolsdetail?lang=zh" target="_blank" rel="noreferrer">智谱清言官网：https://chatglm.cn/main/alltoolsdetail?lang=zh ↗</a></div> : <><label>服务名称<input value={profileForm.providerName} onChange={(e) => setProfileForm({ ...profileForm, providerName: e.target.value })}/></label><label>Base URL<input value={profileForm.baseUrl} onChange={(e) => setProfileForm({ ...profileForm, baseUrl: e.target.value })}/><small className="field-help">例如 https://api.openai.com/v1；接口需要兼容 /chat/completions。</small></label><label>模型 ID<input value={profileForm.model} onChange={(e) => setProfileForm({ ...profileForm, model: e.target.value })} placeholder="例如 gpt-4o-mini"/></label></>}{profileForm.adapterMode !== "openai" && <>{renderWebTokenLogin(profileForm.adapterMode)}{renderTokenGuide(profileForm.adapterMode)}</>}<label>Bearer 令牌<input type="password" value={profileForm.apiKey || ""} onChange={(e) => setProfileForm({ ...profileForm, apiKey: e.target.value })} placeholder={profileForm.id ? "留空则保留原值" : "仅存入 Windows 凭据库"}/></label><label>调用间隔（秒）<input type="number" min={0} max={300} step={0.5} value={profileForm.requestIntervalMs / 1000} onChange={(e) => setProfileForm({ ...profileForm, requestIntervalMs: Math.min(300000, Math.max(0, Math.round(Number(e.target.value || 0) * 1000))) })}/><small className="field-help">0 表示不限制；网页端额度和服务限制仍然有效。</small></label><label className="check"><input type="checkbox" checked={profileForm.isDefault} onChange={(e) => setProfileForm({ ...profileForm, isDefault: e.target.checked })}/>设为默认模型</label><div><button type="button" className="ghost" onClick={() => setProfileForm(initialProfile)}>清空</button><button className="primary" disabled={busy}>保存档案</button></div></form>
     </div></>;
   }
